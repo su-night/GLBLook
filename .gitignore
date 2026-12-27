@@ -1,0 +1,32 @@
+# Local builds and dependencies
+.build/
+bin/
+obj/
+dist/
+node_modules/
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.pdb
+*.app/
+*.appex/
+*.qlplugin
+*.zip
+*.log
+.DS_Store
+Thumbs.db
+
+# Keep local previews, test models and credentials out of the public repository.
+*.[gG][lL][bB]
+*.[gG][lL][tT][fF]
+*.png
+*.jpg
+*.jpeg
+*.webp
+.env*
+*.pfx
+*.p12
+*.key
+*.pem

@@ -1,0 +1,27 @@
+# GLBLook
+
+**GLB 模型快速预览** · Interactive GLB previews for macOS Quick Look and QuickLook for Windows
+
+在文件管理器里选中一个 `.glb` 文件，按空格键查看。拖动模型调整角度，滚动缩放，切换材质、原色、素模与线框，或使用柔光、暖光和轮廓光观察表面细节。
+
+## macOS
+
+[macOS 源码与安装说明](macOS/README.md) · Swift、Metal、AppKit
+
+需要支持 Metal 的 Mac、macOS 14 或更新版本以及带 macOS SDK 的 Xcode。
+
+```sh
+cd macOS
+./build.sh
+./install.sh
+```
+
+应用会安装到 `~/Applications/GLBLook.app`。访达的快速查看和缩略图扩展可独立工作，无需让应用常驻。构建脚本使用本机临时签名。
+
+## Windows
+
+以 [QuickLook for Windows](https://github.com/QL-Win/QuickLook) 为宿主，使用独立的 `.qlplugin` 安装包。macOS 扩展不能直接安装到 Windows。
+
+## 模型与隐私
+
+预览默认场景的静态姿态。建议使用带内嵌贴图的 GLB 2.0 文件。模型在本机读取，仓库不包含用户模型、贴图或测试预览图。两端使用不同的渲染器，材质和光照细节可能有差异。

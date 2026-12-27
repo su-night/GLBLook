@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p .build
-common=(Sources/Model.swift Sources/GLB.swift)
+common=(Sources/Model.swift Sources/Motion.swift Sources/GLB.swift)
 xcrun swiftc -O -swift-version 5 "${common[@]}" Tests/LoaderTests.swift -o .build/LoaderTests
 .build/LoaderTests "$@"
 xcrun swiftc -O -swift-version 5 "${common[@]}" Sources/{Shader,Renderer,Textures}.swift Tests/RenderTests.swift -o .build/RenderTests

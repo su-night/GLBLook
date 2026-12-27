@@ -48,7 +48,12 @@ enum LoaderTests {
     }
 
     static func containerHeader(_ doc: JSON, binLength: Int) throws -> Data {
-        var json = try JSONSerialization.data(withJSONObject: doc, options: .sortedKeys)
+        let json = try JSONSerialization.data(withJSONObject: doc, options: .sortedKeys)
+        return containerHeader(json, binLength: binLength)
+    }
+
+    static func containerHeader(_ raw: Data, binLength: Int) -> Data {
+        var json = raw
         while !json.count.isMultiple(of: 4) { json.append(0x20) }
         var data = Data()
         for word: UInt32 in [0x46546C67, 2, UInt32(28 + json.count + binLength),
@@ -63,6 +68,48 @@ enum LoaderTests {
         var data = try containerHeader(doc, binLength: bin.count)
         data.append(bin)
         return data
+    }
+
+    static func checkAnimationTables() throws {
+        // Put the tables before the mesh, and cross-reference their first and
+        // last entries. All the filler is valid JSON; only two accessors draw.
+        let (_, bin) = triangleParts()
+        func fixture(_ n: Int, positionDelta: Int = 0, viewDelta: Int = 0, extra: String = "") -> Data {
+            let interleaved = #"{"buffer":0,"byteLength":48,"byteStride":16}"#
+            let frame = #"{"buffer":0,"byteLength":12},"#
+            let sample = #"{"bufferView":1,"componentType":5126,"count":1,"type":"VEC3"},"#
+            let clip = #"{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2}]}"#
+            let text = #"""
+            {"buff\u0065rViews":[\#(interleaved),\#(String(repeating: frame, count: n))\#(interleaved)],
+             "anim\u0061tions":[\#(String(repeating: clip + ",", count: n))\#(clip)],
+             "extras":{"name":"escaped \"},] \\ {","extra":[\#(String(repeating: "{},", count: n)){}]},
+             "\u0061ccessors":[
+               {"bufferView":\#(n + 1 + viewDelta),"componentType":5121,"count":3,"type":"VEC4","byteOffset":12,"normalized":true},
+               {"bufferView":1,"componentType":5126,"count":1,"type":"SCALAR","min":[0],"max":[0]},
+               \#(String(repeating: sample, count: n))
+               {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+             "meshes":[{"primitives":[{"attributes":{"POSI\u0054ION":\#(n + 2 + positionDelta),"COLOR_0":0}}]}],
+             "buffers":[{"byteLength":48}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],
+             \#(extra)"asset":{"version":"2.0"}}
+            """#
+            var data = containerHeader(Data(text.utf8), binLength: bin.count)
+            data.append(bin)
+            return data
+        }
+
+        let model = try GLB.decode(fixture(100_001))
+        precondition(model.parts.count == 1 && model.triangleCount == 1)
+        let vertices = model.parts[0].vertices
+        precondition(vertices.map(\.position) == [[0,0,0], [1,0,0], [0,1,0]])
+        precondition(simd_distance(vertices[2].color, SIMD4<Float>(255,0,64,128) / 255) < 0.0001)
+        for invalid in [fixture(1, positionDelta: 1), fixture(1, viewDelta: 1),
+                        fixture(1, extra: #""accessors":[],"#), fixture(1, extra: #""ignored":[},"#)] {
+            do {
+                _ = try GLB.decode(invalid)
+                preconditionFailure("未能拒绝越界引用、重复键或损坏的 JSON")
+            } catch { precondition(!error.localizedDescription.isEmpty) }
+        }
+        print("大型动画表、乱序静态资源与损坏 JSON 检查通过")
     }
 
     static func checkLargeFiles() throws {
@@ -151,7 +198,13 @@ enum LoaderTests {
         // The parser exposes compressed data unchanged. Image decoding belongs to the renderer.
         views.append(["buffer": 0, "byteOffset": bin.count, "byteLength": 4])
         bin.appendWord(0x474E5089)
-        let primitive: JSON = ["material": 0, "attributes": ["POSITION": 0, "TEXCOORD_0": 1, "WEIGHTS_0": 2, "JOINTS_0": 4]]
+        // A single morph target is sampled concurrently with a joint translation.
+        floats([2,0,0, 2,0,0, 2,0,0], "VEC3")
+        floats([0,1], "SCALAR", 2)
+        floats([0,2,0, 0,6,0], "VEC3", 2)
+        floats([0,1], "SCALAR", 2)
+        let primitive: JSON = ["material": 0, "targets": [["POSITION": 5]],
+                               "attributes": ["POSITION": 0, "TEXCOORD_0": 1, "WEIGHTS_0": 2, "JOINTS_0": 4]]
         let nodes: [JSON] = [["mesh": 0, "skin": 0, "translation": [0,100,0]],
                              ["translation": [0,2,0], "children": [2]], ["translation": [0,4,0]]]
         let doc: JSON = [
@@ -162,6 +215,7 @@ enum LoaderTests {
             "buffers": [["byteLength": bin.count]], "bufferViews": views, "accessors": accessors
         ]
         let model = try GLB.decode(container(doc, bin))
+        precondition(model.motion == nil)
         // The input Data has gone out of scope. Its lazily loaded image must still
         // be valid, with reads clipped to the image's own declared range.
         var bytes = [UInt8](repeating: 0, count: 8)
@@ -172,6 +226,51 @@ enum LoaderTests {
         let v = model.parts[0].vertices[0]
         precondition(simd_distance(v.position, [0, 2.5, 0]) < 0.0001, "混合蒙皮或逆绑定矩阵错误")
         precondition(simd_distance(v.tangent, [1, 0, 0, 1]) < 0.0001, "缺失切线生成错误")
+
+        var animated = doc
+        let clip: JSON = ["name": "动作一", "channels": [
+            ["sampler": 0, "target": ["node": 1, "path": "translation"] as JSON] as JSON,
+            ["sampler": 1, "target": ["node": 0, "path": "weights"] as JSON] as JSON],
+            "samplers": [["input": 6, "output": 7], ["input": 6, "output": 8]]]
+        var invalid = clip
+        invalid["samplers"] = [["input": 6, "output": Int.max], ["input": 6, "output": 8]]
+        animated["animations"] = [clip, invalid]
+        let file = try container(animated, bin)
+        let still = try GLB.decode(file)
+        precondition(still.motion == nil)
+        guard let motion = try GLB.decode(file, playback: true).motion else { preconditionFailure("动作目录缺失") }
+        precondition(motion.names == ["动作一", "动作一"])
+        let action = try motion.load(0)
+        precondition(action.duration == 1)
+        let halfway = try action.frame(at: 0.5)
+        precondition(simd_distance(halfway[0][0].position, [1,4.5,0]) < 1e-5, "骨骼及形态目标混合错误")
+        let start = try action.frame(at: 0)
+        precondition(simd_distance(start[0][0].position, v.position) < 1e-5, "回到首帧应重用绑定姿态")
+        for i in [-1,1,2] {
+            do {
+                _ = try motion.load(i)
+                preconditionFailure("无效动作未被拒绝")
+            } catch { precondition(!error.localizedDescription.isEmpty) }
+        }
+        print("按需读取动作、混合蒙皮、形态目标和异常动作检查通过")
+    }
+
+    static func checkMotionTracks() throws {
+        let turn = try MotionTrack(node: 0, property: .rotation, times: [0,1],
+                                   values: [0,0,0,1, 0,0,-0.70710677,-0.70710677], interpolation: "LINEAR", width: 4)
+        let direction = simd_quatf(vector: turn.sample(at: 0.5)).act(SIMD3(1,0,0))
+        precondition(simd_distance(direction, [0.70710677,0.70710677,0]) < 1e-5)
+        let step = try MotionTrack(node: 0, property: .scale, times: [0,1],
+                                   values: [1,1,1, 2,2,2], interpolation: "STEP", width: 3)
+        precondition(step.sample(at: 0.99).x == 1 && step.sample(at: 1).x == 2)
+        let curve = try MotionTrack(node: 0, property: .weights, times: [0,2],
+                                    values: [0,0,1, 0,1,0], interpolation: "CUBICSPLINE", width: 1)
+        precondition(curve.weights(at: 1) == [0.75])
+        do {
+            _ = try MotionTrack(node: 0, property: .weights, times: [1,1],
+                                values: [0,1], interpolation: "LINEAR", width: 1)
+            preconditionFailure("重复关键帧时间未被拒绝")
+        } catch { precondition(!error.localizedDescription.isEmpty) }
     }
 
     static func checkTextureBudget() {
@@ -196,7 +295,9 @@ enum LoaderTests {
     static func checkFixtures() throws {
         checkTextureBudget()
         try checkSkin()
+        try checkMotionTracks()
         try checkLargeFiles()
+        try checkAnimationTables()
         let valid = try triangle()
         let model = try GLB.decode(valid)
         precondition(model.parts.count == 1 && model.triangleCount == 1, "默认场景错误")

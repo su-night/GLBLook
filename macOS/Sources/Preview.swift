@@ -9,6 +9,16 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         preferredContentSize = viewer.frame.size
     }
 
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        viewer.suspendPlayback(false)
+    }
+
+    override func viewWillDisappear() {
+        viewer.suspendPlayback(true)
+        super.viewWillDisappear()
+    }
+
     func preparePreviewOfFile(at url: URL) async throws {
         _ = view
         await viewer.load(url)

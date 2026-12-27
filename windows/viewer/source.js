@@ -1,3 +1,5 @@
+import { staticScene } from './static-scene.js';
+
 // Bound allocations before the GLB reaches Three.js, and keep external resources
 // out of the loader. The HTML policy and LoadingManager also reject network URLs.
 const MiB = 1024 * 1024;
@@ -48,25 +50,13 @@ function imageDimensions(bytes, mimeType) {
   throw new PreviewError('贴图损坏或格式不匹配，请使用内嵌 PNG、JPEG 或 WebP。');
 }
 
-// Bound the expansion of pathological JSON before materializing its object graph.
-// Delimiters in string values (including escaped quotes) are not structure.
 function parseScene(data) {
-  const bytes = new Uint8Array(data);
-  let inString = false, nesting = 0, objects = 0, separators = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    const c = bytes[i];
-    if (inString && c === 92) { i++; continue; }
-    if (c === 34) { inString = !inString; continue; }
-    if (inString) continue;
-    if (c === 123) objects++;
-    if (c === 44) separators++;
-    if (c === 123 || c === 91) nesting++;
-    if (c === 125 || c === 93) nesting--;
-    if (objects > 100_000 || separators > 2_000_000 || nesting > 512)
-      throw new PreviewError('GLB 场景描述结构过于复杂。');
+  try {
+    return staticScene(data, message => { throw new PreviewError(message); });
+  } catch (error) {
+    if (error instanceof PreviewError) throw error;
+    throw new PreviewError('GLB 场景描述无效。');
   }
-  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
-  catch { throw new PreviewError('GLB 场景描述无效。'); }
 }
 
 // ArrayBuffer is convenient for local tests. The Windows host instead exposes
@@ -96,7 +86,7 @@ export async function openGLB(input) {
   requireValid(bin.getUint32(4, true) === 0x004e4942 && binLength % 4 === 0 && binStart + binLength === source.size,
     '请使用带有内嵌二进制数据的 GLB 模型。');
   // Feed the validated object directly to GLTFLoader instead of parsing it twice.
-  const doc = parseScene(await read(20, jsonLength));
+  const { doc, names, action } = parseScene(await read(20, jsonLength));
   delete doc.extras;
   if (doc.asset) delete doc.asset.extras;
   doc.animations = [];
@@ -260,5 +250,48 @@ export async function openGLB(input) {
     return { data, mime: image.mimeType, options };
   }
   const special = doc.asset.generator?.includes('Snowbreak UE Viewer') ?? false;
-  return { doc, special, images: images.length, stats, loadBufferView, loadImage };
+  async function loadAction(index, signal) {
+    signal?.throwIfAborted();
+    const { clip, accessors, bufferViews } = action(index);
+    const ranges = [];
+    let total = 0;
+    for (const [i, a] of accessors.entries()) {
+      const v = bufferViews[a.bufferView];
+      const width = {SCALAR:1, VEC3:3, VEC4:4}[a.type] * 4;
+      const offset = v.byteOffset ?? 0, start = a.byteOffset ?? 0, length = a.count * width;
+      requireValid(v.buffer === 0 && !v.extensions?.EXT_meshopt_compression &&
+        Number.isInteger(offset) && offset >= 0 && Number.isInteger(v.byteLength) &&
+        v.byteLength > 0 && v.byteLength <= bytes-offset &&
+        !a.sparse && a.componentType === 5126 && !a.normalized && !v.byteStride &&
+        Number.isInteger(start) && start >= 0 && (offset + start) % 4 === 0 &&
+        Number.isInteger(a.count) && a.count > 0 && length <= v.byteLength-start,
+        '此动作使用了无效或不支持的关键帧格式。');
+      total += length;
+      requireValid(total <= 96 * MiB, '单个动作的关键帧超过预览预算。');
+      ranges.push({ offset: offset + start, length, i });
+    }
+    // Merge adjacent time/value streams to avoid one native message per bone.
+    ranges.sort((a,b) => a.offset - b.offset);
+    const tracks = [];
+    for (let i = 0; i < ranges.length;) {
+      signal?.throwIfAborted();
+      const start = ranges[i].offset;
+      let end = start + ranges[i].length, j = i + 1;
+      while (j < ranges.length && ranges[j].offset <= end &&
+             ranges[j].offset + ranges[j].length - start <= 4 * MiB) {
+        end = Math.max(end, ranges[j].offset + ranges[j].length);
+        j++;
+      }
+      const chunk = await read(binStart + start, end - start);
+      for (; i < j; i++) {
+        const r = ranges[i];
+        tracks[r.i] = new Float32Array(chunk, r.offset-start, r.length / 4);
+      }
+    }
+    signal?.throwIfAborted();
+    return {clip, tracks, accessors};
+  }
+
+  return { doc, special, images: images.length, stats, loadBufferView, loadImage,
+    animation: action ? { names, loadAction } : null };
 }

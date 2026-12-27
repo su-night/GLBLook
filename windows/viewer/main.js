@@ -1,6 +1,7 @@
 import { Stage, loadModel, release } from './scene.js';
 import { PreviewError } from './source.js';
 import { connect } from './bridge.js';
+import { attachPlayback } from './playback.js';
 
 const get = id => document.getElementById(id);
 const canvas = get('canvas');
@@ -9,7 +10,17 @@ const modes = document.querySelectorAll('[data-mode]');
 let stage, serial = 0, frame = 0;
 const pose = { mode: 'material', lighting: 'soft', light: false };
 
+let disposePlayback;
+function detach() {
+  disposePlayback?.();
+  disposePlayback = undefined;
+  cancelAnimationFrame(frame);
+  frame = 0;
+}
+window.addEventListener('pagehide', detach);
+
 function fail(error) {
+  detach();
   get('toolbar').hidden = true;
   get('info').hidden = true;
   canvas.hidden = true;
@@ -101,6 +112,7 @@ canvas.addEventListener('webglcontextlost', () => fail(new PreviewError('图形�
 
 async function previewGLB(buffer) {
   const id = ++serial;
+  detach();
   try {
     stage ??= new Stage(canvas);
     stage.setModel(null);
@@ -128,6 +140,7 @@ async function previewGLB(buffer) {
     frame = 0;
     stage.draw(pose);
     bridge?.postMessage('loaded');
+    disposePlayback = attachPlayback(model, () => stage.draw(pose), m => bridge?.postMessage(m));
     return true;
   } catch (error) {
     if (id === serial) fail(error);

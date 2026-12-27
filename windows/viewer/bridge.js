@@ -6,8 +6,9 @@ const PAGE = 128 * 1024;
 // One in-flight request per preview: the native side holds a single file handle
 // and a reusable scratch buffer. Shared mappings must be released after copying.
 export function connect(bridge, preview, fail) {
-  let pending;
+  let pending, failure;
   function request(offset, target) {
+    if (failure) throw failure;
     return new Promise((resolve, reject) => {
       pending = { target, resolve, reject };
       bridge.postMessage(`read:${offset}:${target.length}`);
@@ -31,6 +32,12 @@ export function connect(bridge, preview, fail) {
   });
 
   bridge.addEventListener('message', ({data}) => {
+    if (data?.type === 'read-error') {
+      failure = new PreviewError('读取动作失败，请重新打开文件。');
+      pending?.reject(failure);
+      pending = null;
+      return;
+    }
     if (data?.type !== 'source') return;
     const { size } = data;
     if (!Number.isSafeInteger(size) || size < 28 || size > MAX_BYTES) {

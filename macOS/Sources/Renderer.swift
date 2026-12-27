@@ -114,6 +114,7 @@ private struct Surface {
 }
 
 private struct Draw {
+    let slot: Int
     let vertices, indices: MTLBuffer
     let count: Int
     let surface: Surface
@@ -122,7 +123,8 @@ private struct Draw {
     let doubleSided: Bool
     let middle: SIMD3<Float>
 
-    init(_ part: Part, _ gpu: GPU, _ textures: Textures, special: Bool, small: Bool) throws {
+    init(_ part: Part, _ gpu: GPU, _ textures: Textures, slot: Int, special: Bool, small: Bool) throws {
+        self.slot = slot
         let m = part.material
         guard !part.vertices.isEmpty, !part.indices.isEmpty,
               let vb = gpu.device.makeBuffer(bytes: part.vertices, length: MemoryLayout<Vertex>.stride * part.vertices.count),
@@ -157,7 +159,94 @@ private struct Draw {
     }
 }
 
+// Immutable vertex buffers keep frames in flight separate. Textures, indices,
+// samplers and pipelines remain shared with the original static scene.
+struct PosedFrame {
+    let buffers: [MTLBuffer]
+    let center, boundsCenter, size: SIMD3<Float>
+    let framing: SIMD2<Float>
+
+    struct Bounds {
+        var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        var projected = SIMD3<Float>.zero
+        var extent: SIMD2<Float> = .zero
+        init(_ parts: [[Vertex]], _ axes: simd_float3x3) throws {
+            var a = lo, b = hi
+            for part in parts {
+                try Task.checkCancellation()
+                for vertex in part {
+                    let p = vertex.position
+                    lo = simd_min(lo,p)
+                    hi = simd_max(hi,p)
+                    let q = p * axes
+                    a = simd_min(a,q)
+                    b = simd_max(b,q)
+                }
+            }
+            guard length(hi - lo).isFinite else { throw LookError("动画坐标无效。") }
+            projected = axes * ((a + b) * 0.5)
+            extent = SIMD2(b.x - a.x, b.y - a.y)
+        }
+    }
+}
+
+struct Take {
+    let clip: MotionClip
+    private let basis: simd_float3x3
+    private let device: MTLDevice
+    private let anchor, size: SIMD3<Float>
+    private let framing: SIMD2<Float>
+
+    init(clip: MotionClip, basis: simd_float3x3, device: MTLDevice) throws {
+        self.clip = clip
+        self.basis = basis
+        self.device = device
+        // Use one scale across the loop. Follow root motion only beyond a
+        // small margin, keeping the camera still for subtle idle movements.
+        var extent = SIMD2<Float>.zero, maximum = SIMD3<Float>.zero
+        var start = SIMD3<Float>.zero
+        for i in 0..<6 {
+            let bounds = try PosedFrame.Bounds(clip.frame(at: clip.duration * (Float(i)/6)), basis)
+            if i == 0 { start = bounds.projected }
+            extent = simd_max(extent,bounds.extent)
+            maximum = simd_max(maximum,bounds.hi - bounds.lo)
+        }
+        guard max(extent.x,extent.y) > 1e-9 else { throw LookError("动画中没有可见网格。") }
+        anchor = start
+        size = maximum * 1.06
+        framing = extent * 1.06
+    }
+
+    func render(at time: Float) throws -> PosedFrame {
+        let parts = try clip.frame(at: time)
+        let bounds = try PosedFrame.Bounds(parts, basis)
+        let slack = SIMD3<Float>(repeating: length(size)*0.02)
+        let target = simd_clamp(anchor, bounds.projected-slack, bounds.projected+slack)
+        let buffers: [MTLBuffer] = try parts.map { part in
+            guard !part.isEmpty, let buffer = device.makeBuffer(bytes: part,
+                     length: MemoryLayout<Vertex>.stride * part.count) else { throw LookError("动画显存不足。") }
+            return buffer
+        }
+        return PosedFrame(buffers: buffers, center: target, boundsCenter: (bounds.lo+bounds.hi)*0.5,
+                           size: simd_max(size,bounds.hi-bounds.lo), framing: framing)
+    }
+}
+
 final class Scene {
+    let motion: ModelMotion?
+    private var frame: PosedFrame?
+
+    func display(_ pose: PosedFrame?) throws {
+        if let pose {
+            for d in opaque + transparent {
+                guard pose.buffers.indices.contains(d.slot), pose.buffers[d.slot].length == d.vertices.length
+                else { throw LookError("动画和网格不匹配。") }
+            }
+        }
+        frame = pose
+    }
+
     let gpu: GPU
     let home: Orbit
     let triangles, images: Int
@@ -171,6 +260,7 @@ final class Scene {
     init(_ model: Model, thumbnail: Bool = false) throws {
         let device = try GPU.shared.get()
         gpu = device
+        motion = thumbnail ? nil : model.motion
         triangles = model.triangleCount
         images = model.images.count
         let pose = model.isSnowbreak ? Orbit(yaw: .pi / 2) : Orbit(yaw: 0.24, pitch: 0.12)
@@ -182,7 +272,7 @@ final class Scene {
         reducedTextures = textures.plan.reduced
         skippedTextures = textures.plan.skipped
         var solid: [Draw] = [], alpha: [Draw] = []
-        for part in model.parts {
+        for (slot, part) in model.parts.enumerated() {
             try Task.checkCancellation()
             for vertex in part.vertices {
                 let p = vertex.position
@@ -192,7 +282,7 @@ final class Scene {
                 minView = simd_min(minView,q)
                 maxView = simd_max(maxView,q)
             }
-            let draw = try Draw(part, device, textures, special: model.isSnowbreak, small: thumbnail)
+            let draw = try Draw(part, device, textures, slot: slot, special: model.isSnowbreak, small: thumbnail)
             if draw.surface.alpha.y > 0 { alpha.append(draw) } else { solid.append(draw) }
         }
         let extent = maxView - minView
@@ -228,7 +318,7 @@ final class Scene {
         encoder.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 1)
         // Exclude blended decals and veils, preserve holes in cutout textures.
         for d in opaque {
-            encoder.setVertexBuffer(d.vertices, offset: 0, index: 0)
+            encoder.setVertexBuffer(frame?.buffers[d.slot] ?? d.vertices, offset: 0, index: 0)
             var surface = d.surface
             encoder.setFragmentBytes(&surface, length: MemoryLayout<Surface>.stride, index: 1)
             encoder.setFragmentTexture(d.maps[0], index: 0)
@@ -241,6 +331,10 @@ final class Scene {
     func encode(_ command: MTLCommandBuffer, pass: MTLRenderPassDescriptor, aspect: Float, pose: Orbit,
                 transparentBackground: Bool = false) throws {
         let basis = pose.basis
+        let size = frame?.size ?? self.size
+        let center = frame?.center ?? self.center
+        let framing = frame?.framing ?? self.framing
+        let boundsCenter = frame?.boundsCenter ?? self.boundsCenter
         // Fit a light-space orthographic projection to the mesh bounds. It is independent
         // of pan and zoom, so small camera movements do not cause shadow swimming.
         let key = pose.lighting.key
@@ -274,7 +368,7 @@ final class Scene {
         encoder.setFrontFacing(.counterClockwise)
         func draw(_ d: Draw) {
             encoder.setCullMode(d.doubleSided ? .none : .back)
-            encoder.setVertexBuffer(d.vertices, offset: 0, index: 0)
+            encoder.setVertexBuffer(frame?.buffers[d.slot] ?? d.vertices, offset: 0, index: 0)
             var surface = d.surface
             encoder.setFragmentBytes(&surface, length: MemoryLayout<Surface>.stride, index: 1)
             for i in d.maps.indices {

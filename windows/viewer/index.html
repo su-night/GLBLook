@@ -56,6 +56,23 @@
       line-height: 1.65;
       text-align: center;
     }
+    #playback {
+      display: grid;
+      grid-template-columns: 32px min(34%,280px) minmax(40px,1fr) auto;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 14px 6px 9px;
+      background: #191d24;
+      font-variant-numeric: tabular-nums;
+    }
+    #play:disabled { opacity: 0.45; cursor: default; background: transparent; }
+    #play svg { stroke: none; fill: currentColor; }
+    #play[data-playing="true"] .start, #play[data-playing="false"] .pause { display: none; }
+    #clip { min-width: 0; width: 100%; padding-left: 8px; background: #ffffff10; text-overflow: ellipsis; }
+    #seek { width: 100%; min-width: 0; height: 28px; margin: 0; accent-color: #439af4; cursor: pointer; }
+    #seek:disabled { cursor: default; }
+    #time, #motion-status { color: #c6cdd8; font-size: 12px; white-space: nowrap; }
+    #motion-status { grid-column: 3 / -1; overflow: hidden; text-overflow: ellipsis; }
     #toolbar {
       display: grid;
       grid-template-columns: 1fr auto 1fr;
@@ -101,7 +118,7 @@
     .lights { position: relative; }
     .lights svg { position: absolute; top: 8px; left: 9px; width: 16px; height: 16px; }
     #lighting { width: 102px; padding-left: 29px; background-color: #ffffff10; }
-    #lighting option { color: #eef2f8; background: #242a33; }
+    select option { color: #eef2f8; background: #242a33; }
     #lighting:disabled { cursor: default; color: #838b99; }
     #lighting:disabled + svg { color: #838b99; }
     #zoom { min-width: 49px; text-align: center; font-variant-numeric: tabular-nums; color: #c6cdd8; }
@@ -112,6 +129,8 @@
       .display { gap: 8px; }
     }
     @media (max-width: 589px) {
+      #playback { padding-inline: 6px 10px; gap: 6px; }
+      #time { font-size: 11px; }
       #toolbar {
         grid-template-columns: 1fr 1fr;
         grid-template-areas: "display display" "tools scale";
@@ -123,6 +142,8 @@
       .modes button { flex: 1; }
     }
     @media (max-width: 315px) {
+      #playback { grid-template-columns: 28px minmax(0,1fr) minmax(0,1fr); }
+      #time { display: none; }
       .lights svg, #zoom { display: none; }
       #lighting { width: 75px; padding-left: 4px; }
       .modes button { width: 32px; }
@@ -135,6 +156,18 @@
     <div id="status" role="status">正在读取模型…</div>
     <div id="info" hidden></div>
   </main>
+  <section id="playback" aria-label="动画播放" hidden>
+    <button id="play" title="播放动画" aria-label="播放动画" data-playing="false" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path class="start" d="M6 3L21 12L6 21Z"/>
+        <path class="pause" d="M5 4H10V20H5ZM14 4H19V20H14Z"/>
+      </svg>
+    </button>
+    <select id="clip" aria-label="动画片段" title="选择动画片段"></select>
+    <input id="seek" type="range" aria-label="播放进度（秒）" title="拖动查看动作" min="0" max="1" step="any" value="0" disabled>
+    <span id="time" aria-label="已播放时间和总时长"></span>
+    <span id="motion-status" role="status" hidden></span>
+  </section>
   <footer id="toolbar" aria-label="模型预览工具" hidden>
     <div class="group tools">
       <button id="left" title="向左旋转 45°" aria-label="向左旋转 45°">

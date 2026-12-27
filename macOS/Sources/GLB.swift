@@ -119,10 +119,10 @@ final class EmbeddedImage {
 
 /// GLB 2.0, embedded resources only. The preview is a snapshot of the default scene.
 enum GLB {
-    static func load(_ url: URL) throws -> Model { try decode(GLBSource(url)) }
-    static func decode(_ data: Data) throws -> Model { try decode(GLBSource(data)) }
+    static func load(_ url: URL, playback: Bool = false) throws -> Model { try decode(GLBSource(url), playback: playback) }
+    static func decode(_ data: Data, playback: Bool = false) throws -> Model { try decode(GLBSource(data), playback: playback) }
 
-    private static func decode(_ source: GLBSource) throws -> Model {
+    private static func decode(_ source: GLBSource, playback: Bool) throws -> Model {
         guard source.count <= Int(UInt32.max) else { throw LookError("GLB 2.0 的文件长度必须小于 4 GiB。") }
         guard source.count >= 20 else { throw LookError("GLB 文件头不完整。") }
         func word(_ data: Data, _ at: Int) -> Int {
@@ -159,7 +159,7 @@ enum GLB {
             cursor += size
         }
         guard let json else { throw LookError("GLB 缺少场景描述。") }
-        let doc = try document(source.read(at: json.lowerBound, count: json.count))
+        let doc = try document(source.read(at: json.lowerBound, count: json.count), playback: playback)
         guard doc.asset.version == "2.0" else { throw LookError("只支持 glTF 2.0。") }
         for ext in doc.extensionsRequired ?? [] {
             switch ext {
@@ -179,28 +179,260 @@ enum GLB {
         return model
     }
 
-    // Bound decoded collection growth as well as encoded size. Braces in names or
-    // other string metadata must not count as structure.
-    private static func document(_ data: Data) throws -> Document {
-        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            var objects = 0, separators = 0
-            var quoted = false, escaped = false
-            for i in raw.indices {
-                if i & 0xFFFF == 0 { try Task.checkCancellation() }
-                let b = raw[i]
-                if escaped { escaped = false; continue }
-                if quoted && b == 0x5C { escaped = true; continue }
-                if b == 0x22 { quoted.toggle(); continue }
-                if quoted { continue }
-                if b == 0x7B { objects += 1 }
-                if b == 0x2C { separators += 1 }
-                guard objects <= 100_000, separators <= 2_000_000 else {
-                    throw LookError("GLB 描述数据过于复杂。")
-                }
+    private static func document(_ data: Data, playback: Bool) throws -> Document {
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var parser = SceneJSON(bytes: bytes)
+            do { return try parser.document(playback: playback) }
+            catch is DecodingError { throw LookError("GLB 场景描述无效，无法解析。") }
+        }
+    }
+}
+
+/// Scan the JSON structure without allocating all the
+/// animation objects, then decode only the referenced entries of each shared
+/// table. Original indices are preserved, even if a table precedes the meshes.
+private struct SceneJSON {
+    let bytes: UnsafeRawBufferPointer
+    private let decoder = JSONDecoder()
+    private let invalid = LookError("GLB 场景描述无效，无法解析。")
+    private var cursor = 0
+    private var nextCheck = 0
+    private var objects = 0
+    private var separators = 0
+
+    init(bytes: UnsafeRawBufferPointer) { self.bytes = bytes }
+
+    mutating func document(playback: Bool) throws -> Document {
+        spaces()
+        guard take(0x7B) else { throw invalid }
+        var members = Set<String>()
+        var accessors: Range<Int>?, views: Range<Int>?
+        var clips = [Document.ClipInfo]()
+        var scene = Data([0x7B])
+        repeat {
+            spaces()
+            let start = cursor
+            try string()
+            guard cursor - start <= 4096, members.count < 1024 else { throw invalid }
+            let name = try decoder.decode(String.self, from: Data(bytes[start..<cursor]))
+            guard members.insert(name).inserted else { throw invalid }
+            spaces()
+            guard take(0x3A) else { throw invalid }
+            spaces()
+            let offset = cursor
+            let keep = Document.CodingKeys(rawValue: name) != nil
+            if name == "animations" && playback {
+                clips = try directory()
+            } else {
+                try value(keep: keep)
+            }
+            if name == "accessors" { accessors = offset..<cursor }
+            if name == "bufferViews" { views = offset..<cursor }
+            if keep {
+                if scene.count > 1 { scene.append(0x2C) }
+                scene.append(contentsOf: bytes[start..<cursor])
+            }
+            spaces()
+        } while take(0x2C)
+        guard take(0x7D), let accessors, let views else { throw invalid }
+        spaces()
+        guard cursor == bytes.count else { throw invalid }
+        scene.append(0x7D)
+        var doc = try decoder.decode(Document.self, from: scene)
+
+        var used = Set((doc.skins ?? []).compactMap(\.inverseBindMatrices))
+        for mesh in doc.meshes {
+            for primitive in mesh.primitives {
+                if let i = primitive.indices { used.insert(i) }
+                used.formUnion(primitive.attributes.values)
+                for target in primitive.targets ?? [] { used.formUnion(target.values) }
+                guard used.count <= 100_000 else { throw LookError("模型引用的顶点属性过多。") }
             }
         }
-        do { return try JSONDecoder().decode(Document.self, from: data) }
-        catch { throw LookError("GLB 场景描述无效，无法解析。") }
+        doc.clips = clips
+        doc.accessorRange = accessors
+        doc.viewRange = views
+        doc.accessors = try table(at: accessors.lowerBound, indices: used)
+        var usedViews = Set(doc.accessors.values.compactMap(\.bufferView))
+        usedViews.formUnion((doc.images ?? []).compactMap(\.bufferView))
+        doc.bufferViews = try table(at: views.lowerBound, indices: usedViews)
+        return doc
+    }
+
+    // Capture names and byte spans only. Channels and sampler tables can make
+    // up the bulk of the file and are decoded for one clip on demand.
+    private mutating func directory() throws -> [Document.ClipInfo] {
+        guard take(0x5B) else { throw invalid }
+        spaces()
+        if take(0x5D) { return [] }
+        var entries = [Document.ClipInfo]()
+        repeat {
+            spaces()
+            let start = cursor
+            if entries.count >= 4096 {
+                try value(keep: false)
+                spaces()
+                continue
+            }
+            guard take(0x7B) else { throw invalid }
+            var title: String?
+            spaces()
+            if !take(0x7D) {
+                repeat {
+                    spaces()
+                    let key = cursor
+                    try string()
+                    let isName = try cursor - key <= 32 && decoder.decode(String.self, from: Data(bytes[key..<cursor])) == "name"
+                    spaces()
+                    guard take(0x3A) else { throw invalid }
+                    spaces()
+                    let text = cursor
+                    try value(keep: false)
+                    if isName && cursor - text <= 1024 {
+                        title = try? decoder.decode(String.self, from: Data(bytes[text..<cursor]))
+                    }
+                    spaces()
+                } while take(0x2C)
+                guard take(0x7D) else { throw invalid }
+            }
+            let name = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            entries.append(.init(name: name.isEmpty ? "动作 \(entries.count + 1)" : name, range: start..<cursor))
+            spaces()
+        } while take(0x2C)
+        guard take(0x5D) else { throw invalid }
+        return entries
+    }
+
+    mutating func clip() throws -> Document.Animation {
+        try value(keep: true)
+        guard cursor == bytes.count else { throw invalid }
+        return try decoder.decode(Document.Animation.self, from: Data(bytes))
+    }
+
+    // The first pass already validated the full array. Stop as soon as all
+    // requested indices are found; a high sparse index never sizes an array.
+    mutating func table<T: Decodable>(at offset: Int, indices: Set<Int>) throws -> [Int: T] {
+        cursor = offset
+        nextCheck = offset
+        guard take(0x5B) else { throw invalid }
+        var result = [Int: T]()
+        var index = 0
+        while result.count < indices.count {
+            spaces()
+            guard cursor < bytes.count, bytes[cursor] != 0x5D else { break }
+            let start = cursor
+            let keep = indices.contains(index)
+            try value(keep: keep)
+            if keep { result[index] = try decoder.decode(T.self, from: Data(bytes[start..<cursor])) }
+            index += 1
+            spaces()
+            if !take(0x2C) { break }
+        }
+        guard result.count == indices.count else { throw LookError("模型中的资源索引超出范围。") }
+        return result
+    }
+
+    private mutating func spaces() {
+        while cursor < bytes.count {
+            switch bytes[cursor] {
+            case 0x20, 9, 10, 13: cursor += 1
+            default: return
+            }
+        }
+    }
+
+    private mutating func take(_ byte: UInt8) -> Bool {
+        guard cursor < bytes.count, bytes[cursor] == byte else { return false }
+        cursor += 1
+        return true
+    }
+
+    private mutating func string() throws {
+        guard take(0x22) else { throw invalid }
+        let start = cursor
+        var ascii = true
+        while cursor < bytes.count {
+            let byte = bytes[cursor]
+            cursor += 1
+            if byte == 0x22 {
+                if !ascii && String(bytes: bytes[start..<(cursor - 1)], encoding: .utf8) == nil { throw invalid }
+                return
+            }
+            if byte >= 0x80 { ascii = false }
+            guard byte >= 0x20 else { throw invalid }
+            if byte != 0x5C { continue }
+            guard cursor < bytes.count else { throw invalid }
+            let escape = bytes[cursor]
+            cursor += 1
+            switch escape {
+            case 0x22, 0x5C, 0x2F, 98, 102, 110, 114, 116: break
+            case 117:
+                for _ in 0..<4 {
+                    guard cursor < bytes.count else { throw invalid }
+                    switch bytes[cursor] {
+                    case 48...57, 65...70, 97...102: cursor += 1
+                    default: throw invalid
+                    }
+                }
+            default: throw invalid
+            }
+        }
+        throw invalid
+    }
+
+    private mutating func digits() throws {
+        let start = cursor
+        while cursor < bytes.count && (48...57).contains(bytes[cursor]) { cursor += 1 }
+        guard cursor != start else { throw invalid }
+    }
+
+    private mutating func value(keep: Bool, depth: Int = 0) throws {
+        guard depth < 128, cursor < bytes.count else { throw invalid }
+        if cursor >= nextCheck {
+            try Task.checkCancellation()
+            nextCheck = cursor + 65536
+        }
+        switch bytes[cursor] {
+        case 0x22: try string()
+        case 0x7B, 0x5B:
+            let object = bytes[cursor] == 0x7B
+            let close: UInt8 = object ? 0x7D : 0x5D
+            if keep && object {
+                objects += 1
+                guard objects <= 100_000 else { throw LookError("GLB 静态场景数据过于复杂。") }
+            }
+            cursor += 1
+            spaces()
+            if take(close) { return }
+            while true {
+                if object {
+                    try string()
+                    spaces()
+                    guard take(0x3A) else { throw invalid }
+                    spaces()
+                }
+                try value(keep: keep, depth: depth + 1)
+                spaces()
+                if take(close) { return }
+                guard take(0x2C) else { throw invalid }
+                if keep {
+                    separators += 1
+                    guard separators <= 2_000_000 else { throw LookError("GLB 静态场景数据过于复杂。") }
+                }
+                spaces()
+            }
+        case 116, 102, 110:
+            let literal = bytes[cursor] == 116 ? "true" : (bytes[cursor] == 102 ? "false" : "null")
+            for c in literal.utf8 where !take(c) { throw invalid }
+        default:
+            _ = take(45)
+            if !take(48) { try digits() }
+            if take(46) { try digits() }
+            if take(101) || take(69) {
+                if !take(43) { _ = take(45) }
+                try digits()
+            }
+        }
     }
 }
 
@@ -271,7 +503,26 @@ private struct Document: Decodable {
     }
 
     let asset: Asset, extensionsRequired: [String]?
-    let buffers: [Buffer], bufferViews: [View], accessors: [Accessor]
+    enum CodingKeys: String, CodingKey {
+        case asset, extensionsRequired, buffers, nodes, scenes, scene, meshes, skins
+        case images, textures, samplers, materials
+    }
+    let buffers: [Buffer]
+    struct ClipInfo {
+        let name: String, range: Range<Int>
+    }
+    struct Animation: Decodable {
+        struct Channel: Decodable {
+            struct Target: Decodable { let node: Int?, path: String }
+            let sampler: Int, target: Target
+        }
+        struct Sampler: Decodable { let input, output: Int; let interpolation: String? }
+        let channels: [Channel], samplers: [Sampler]
+    }
+    var clips = [ClipInfo]()
+    var accessorRange = 0..<0, viewRange = 0..<0
+    var bufferViews = [Int: View]()
+    var accessors = [Int: Accessor]()
     let nodes: [Node], scenes: [Scene]?, scene: Int?, meshes: [Mesh], skins: [Skin]?
     let images: [Image]?, textures: [Texture]?, samplers: [Sampler]?, materials: [Surface]?
 }
@@ -300,7 +551,7 @@ private struct Stream {
     let count: Int, lanes: Int, stride: Int, scalar: Int, width: Int, normalized: Bool
 
     init(_ reader: Reader, _ index: Int, lanes allowed: [Int], count expected: Int? = nil, prefix: Int? = nil) throws {
-        let a = try reader.doc.accessors.checked(index)
+        guard let a = reader.doc.accessors[index] else { throw LookError("顶点属性索引无效。") }
         guard let view = a.bufferView, a.sparse == nil else { throw LookError("暂不支持稀疏或无数据的访问器。") }
         switch a.type {
         case "SCALAR": lanes = 1
@@ -326,7 +577,7 @@ private struct Stream {
         normalized = a.normalized ?? false
         let raw = try reader.view(view)
         let size = width * lanes
-        let step = reader.doc.bufferViews[view].byteStride ?? size
+        let step = reader.doc.bufferViews[view]?.byteStride ?? size
         stride = size
         let start = a.byteOffset ?? 0
         guard step >= size, step <= 252, start >= 0, start <= raw.count,
@@ -378,7 +629,7 @@ private struct Reader {
     let bin: Range<Int>
 
     func view(_ index: Int) throws -> Range<Int> {
-        let v = try doc.bufferViews.checked(index)
+        guard let v = doc.bufferViews[index] else { throw LookError("缓冲区索引无效。") }
         let start = v.byteOffset ?? 0
         guard v.buffer == 0, start >= 0, start <= bin.count, v.byteLength > 0,
               v.byteLength <= bin.count - start else { throw LookError("缓冲区范围无效。") }
@@ -458,16 +709,20 @@ private struct Reader {
 
         // Resolve the full hierarchy before reading meshes; joints can live under other roots.
         var world = [simd_float4x4?](repeating: nil, count: doc.nodes.count)
-        var stack = roots.reversed().map { ($0, matrix_identity_float4x4) }
+        var stack = roots.reversed().map { ($0, Optional<Int>.none) }
+        var order = [(node: Int, parent: Int?)]()
+        var bindings = [Binding]()
         var visible = [Int]()
         while let (index, parent) = stack.popLast() {
             let node = try doc.nodes.checked(index)
             guard world[index] == nil else { throw LookError("GLB 节点存在循环或重复引用。") }
-            let transform = try parent * node.transform()
+            let parentWorld = parent.flatMap { world[$0] } ?? matrix_identity_float4x4
+            let transform = try parentWorld * node.transform()
+            if !doc.clips.isEmpty { order.append((index, parent)) }
             world[index] = transform
             if node.mesh != nil { visible.append(index) }
             if let children = node.children {
-                for child in children.reversed() { stack.append((child, transform)) }
+                for child in children.reversed() { stack.append((child, index)) }
             }
         }
 
@@ -506,6 +761,12 @@ private struct Reader {
                 guard budget.parts >= 0 else { throw LookError("模型图元数量超过预览上限。") }
                 guard (4...6).contains(primitive.mode ?? 4) else { continue }
                 let material = try primitive.material.map(surfaces.checked) ?? Material()
+                // Ignore only the untextured helper generated for the hair occlusion pass.
+                if result.generator.hasPrefix("OpenGacha "), material.name == "MAT_HairShadow",
+                   !primitive.attributes.keys.contains(where: { $0.hasPrefix("TEXCOORD_") }),
+                   material.colorMap == nil, material.normalMap == nil, material.metalRoughMap == nil,
+                   material.occlusionMap == nil, material.emissionMap == nil { continue }
+                if !doc.clips.isEmpty { bindings.append(Binding(node: index, primitive: primitive, material: material)) }
                 let part = try geometry(primitive, material: material, transform: transform,
                                         palette: palette, skipColor: skipColor,
                                         weights: node.weights ?? mesh.weights ?? [], budget: &budget)
@@ -513,7 +774,180 @@ private struct Reader {
             }
         }
         guard !result.parts.isEmpty else { throw LookError("默认场景中没有可预览的三角网格。") }
+        if !doc.clips.isEmpty {
+            result.motion = ModelMotion(names: doc.clips.map(\.name), prepare: {
+                try self.rig(order: order, bindings: bindings, skipColor: skipColor)
+            }, read: { index, rig in try self.clip(index, rig: rig) })
+        }
         return result
+    }
+
+    private struct Binding {
+        let node: Int
+        let primitive: Document.Primitive
+        let material: Material
+    }
+
+    // Read local bind meshes once, only when a clip is selected. Static vertices
+    // have already been deformed into world space and cannot be skinned twice.
+    private func rig(order: [(node: Int, parent: Int?)], bindings: [Binding], skipColor: Bool) throws -> MotionRig {
+        try source.verify()
+        var rest = [MotionRig.Pose](repeating: .init(), count: doc.nodes.count)
+        for (id, _) in order {
+            let node = doc.nodes[id] // Shape and transform validated by model().
+            if node.matrix != nil {
+                rest[id].matrix = try node.transform()
+                continue
+            }
+            if let t = node.translation { rest[id].translation = SIMD3(t[0],t[1],t[2]) }
+            if let q = node.rotation { rest[id].rotation = simd_normalize(vec4(q,0)) }
+            if let s = node.scale { rest[id].scale = SIMD3(s[0],s[1],s[2]) }
+        }
+
+        var budget = Budget(vertices: 400_000)
+        var skins = [Int: [MotionRig.Joint]]()
+        var meshes = [MotionRig.Mesh]()
+        var deltas = [Int: [SIMD3<Float>]]()
+        for item in bindings {
+            try Task.checkCancellation()
+            let p = item.primitive
+            guard let position = p.attributes["POSITION"], let stream = doc.accessors[position],
+                  stream.count <= budget.vertices else { throw LookError("动作顶点超过 40 万个，仍可预览默认姿态。") }
+            let part = try geometry(p, material: item.material, transform: matrix_identity_float4x4,
+                                    palette: nil, skipColor: skipColor, weights: [], budget: &budget)
+            let count = part.vertices.count
+            let node = doc.nodes[item.node]
+            var influences = [[MotionRig.Influence]]()
+            if let id = node.skin {
+                let skin = try (doc.skins ?? []).checked(id)
+                if skins[id] == nil {
+                    let bind = try skin.inverseBindMatrices.map { try Stream(self, $0, lanes: [16], prefix: skin.joints.count) }
+                    skins[id] = skin.joints.enumerated().map { i, joint in
+                        let matrix = bind.map { simd_float4x4(columns: ($0.v4(i),$0.v4(i,4),$0.v4(i,8),$0.v4(i,12))) }
+                        return .init(node: joint, inverseBind: matrix ?? matrix_identity_float4x4)
+                    }
+                }
+                for set in 0..<4 {
+                    guard let ji = p.attributes["JOINTS_\(set)"], let wi = p.attributes["WEIGHTS_\(set)"] else { break }
+                    let joints = try Stream(self, ji, lanes: [4], count: count)
+                    let weights = try Stream(self, wi, lanes: [4], count: count)
+                    let group = try (0..<count).map { i -> MotionRig.Influence in
+                        if i & 0xFFF == 0 { try Task.checkCancellation() }
+                        var inf = MotionRig.Influence()
+                        inf.weights = weights.v4(i)
+                        for lane in 0..<4 where inf.weights[lane] != 0 {
+                            let joint = joints.unsigned(i,lane)
+                            guard skin.joints.indices.contains(joint), let value = UInt16(exactly: joint) else {
+                                throw LookError("动作关节索引越界。")
+                            }
+                            inf.joints[lane] = value
+                        }
+                        return inf
+                    }
+                    influences.append(group)
+                }
+            }
+
+            let targets = p.targets ?? []
+            guard targets.count <= 256, let mesh = node.mesh else { throw LookError("动作形态目标过多。") }
+            let weights = node.weights ?? doc.meshes[mesh].weights ?? Array(repeating: Float.zero, count: targets.count)
+            guard weights.count == targets.count,
+                  rest[item.node].weights.isEmpty || rest[item.node].weights.count == weights.count else {
+                throw LookError("动作形态目标数量不一致。")
+            }
+            rest[item.node].weights = weights
+            var morphs = [MotionRig.Morph]()
+            for target in targets {
+                budget.morphs -= count
+                guard budget.morphs >= 0 else { throw LookError("动作形态目标数据超过播放上限。") }
+                func offset(_ key: String) throws -> [SIMD3<Float>]? {
+                    guard let id = target[key] else { return nil }
+                    if let data = deltas[id] {
+                        guard data.count == count else { throw LookError("动作形态顶点数量无效。") }
+                        return data
+                    }
+                    let stream = try Stream(self, id, lanes: [3], count: count)
+                    let data = (0..<count).map(stream.v3)
+                    deltas[id] = data
+                    return data
+                }
+                morphs.append(try .init(positions: offset("POSITION"), normals: offset("NORMAL"), tangents: offset("TANGENT")))
+            }
+            meshes.append(.init(node: item.node, vertices: part.vertices, skin: node.skin, influences: influences, morphs: morphs))
+        }
+        try source.verify()
+        return MotionRig(rest: rest, order: order, skins: skins, meshes: meshes)
+    }
+
+    private func scan<T>(_ range: Range<Int>, _ body: (inout SceneJSON) throws -> T) throws -> T {
+        // In GLB 2.0 the first chunk is JSON, after a 12-byte file header and 8-byte chunk header.
+        let data = try source.read(at: 20 + range.lowerBound, count: range.count)
+        return try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            var scanner = SceneJSON(bytes: raw)
+            do { return try body(&scanner) }
+            catch is DecodingError { throw LookError("动作描述无效。") }
+        }
+    }
+
+    private func clip(_ index: Int, rig: MotionRig) throws -> MotionClip {
+        try source.verify()
+        let info = try doc.clips.checked(index)
+        let clip = try scan(info.range) { try $0.clip() }
+        guard !clip.channels.isEmpty, clip.channels.count <= 16_384, clip.samplers.count <= 16_384 else {
+            throw LookError("动作通道数量无效或过多。")
+        }
+        var used = Set<Int>()
+        for channel in clip.channels {
+            let sampler = try clip.samplers.checked(channel.sampler)
+            used.insert(sampler.input)
+            used.insert(sampler.output)
+        }
+        var selected = doc
+        selected.accessors = try scan(doc.accessorRange) { try $0.table(at: 0, indices: used) }
+        let views = Set(selected.accessors.values.compactMap(\.bufferView))
+        selected.bufferViews = try scan(doc.viewRange) { try $0.table(at: 0, indices: views) }
+        let reader = Reader(doc: selected, source: source, bin: bin)
+
+        var remaining = 16 * 1024 * 1024 // 64 MiB of flattened samples per clip.
+        var samples = [Int: [Float]]()
+        func values(_ id: Int, lanes: Int) throws -> [Float] {
+            guard let a = selected.accessors[id], a.count > 0, a.count <= remaining / lanes else {
+                throw LookError("单个动作的关键帧数据超过播放上限。")
+            }
+            remaining -= a.count * lanes
+            if let cached = samples[id], cached.count == a.count * lanes { return cached }
+            let data = try Stream(reader, id, lanes: [lanes])
+            var result = [Float]()
+            result.reserveCapacity(data.count * lanes)
+            for i in 0..<data.count {
+                if i & 0x3FFF == 0 { try Task.checkCancellation() }
+                for j in 0..<lanes { result.append(data.value(i,j)) }
+            }
+            samples[id] = result
+            return result
+        }
+
+        var duration: Float = 0
+        var tracks = [MotionTrack]()
+        var properties = [Int: Set<MotionTrack.Property>]()
+        for channel in clip.channels {
+            try Task.checkCancellation()
+            guard let node = channel.target.node, rig.rest.indices.contains(node),
+                  let key = MotionTrack.Property(rawValue: channel.target.path),
+                  properties[node, default: []].insert(key).inserted,
+                  key == .weights || rig.rest[node].matrix == nil else {
+                throw LookError("动作通道目标无效或暂不支持。")
+            }
+            let sampler = try clip.samplers.checked(channel.sampler)
+            let width = key == .rotation ? 4 : (key == .weights ? rig.rest[node].weights.count : 3)
+            let times = try values(sampler.input, lanes: 1)
+            let data = try values(sampler.output, lanes: key == .weights ? 1 : width)
+            tracks.append(try MotionTrack(node: node, property: key, times: times, values: data,
+                                          interpolation: sampler.interpolation ?? "LINEAR", width: width))
+            duration = max(duration, times.last ?? 0)
+        }
+        try source.verify()
+        return MotionClip(rig: rig, tracks: tracks, duration: duration)
     }
 
     private struct Budget {

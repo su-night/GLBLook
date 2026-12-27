@@ -162,3 +162,62 @@ test('only the default scene and its referenced image headers are needed', async
   assert.deepEqual(result.doc.scenes,[{nodes:[0]}]);
   assert.equal(result.stats.skipped,0);
 });
+
+test('animation-heavy tables are projected onto referenced static and per-clip records', async () => {
+  const last = 100_100;
+  const buffer = triangle(m => {
+    const point = m.accessors[0], view = m.bufferViews[0];
+    m.bufferViews = Array(last).fill({buffer:0,byteLength:12});
+    m.bufferViews.push(view);
+    m.accessors = Array(last).fill({bufferView:0,type:'VEC3',componentType:5126,count:1});
+    m.accessors.push({...point,bufferView:last});
+    m.accessors[1] = {bufferView:0,type:'SCALAR',componentType:5126,count:1};
+    m.meshes[0].primitives[0].attributes.POSITION = last;
+    m.animations = Array.from({length:128},(_,i) => ({
+      name: 'clip "x" ' + i,
+      samplers: [{input:1,output:i+2}],
+      channels: [{sampler:0,target:{node:0,path:'translation'}}]
+    }));
+  });
+  const file = await openGLB(buffer);
+  assert.equal(file.doc.accessors.length,1);
+  assert.equal(file.doc.bufferViews.length,1);
+  assert.equal(file.doc.meshes[0].primitives[0].attributes.POSITION,0);
+  assert.equal((await file.loadBufferView(0)).byteLength,36);
+  assert.equal(file.animation.names[127],'clip "x" 127');
+  const motion = await file.animation.loadAction(127);
+  assert.deepEqual(motion.clip.samplers,[{input:0,output:1}]);
+  assert.deepEqual([...motion.tracks[1]],[-1,-1,0]);
+  await assert.rejects(file.animation.loadAction(128),PreviewError);
+  await assert.rejects(file.animation.loadAction(0,AbortSignal.abort()), {name:'AbortError'});
+});
+
+test('bad optional actions leave the static mesh readable, bad mesh references fail', async () => {
+  const file = await openGLB(triangle(m => {
+    m.animations = [{channels:[],samplers:[{input:0,output:2147483647}]}];
+  }));
+  assert.equal(file.doc.accessors[0].count,3);
+  await assert.rejects(file.animation.loadAction(0),PreviewError);
+  await assert.rejects(openGLB(triangle(m => {m.meshes[0].primitives[0].attributes.POSITION=1;})), PreviewError);
+  await assert.rejects(openGLB(triangle(m => {m.accessors[0].bufferView=Number.MAX_SAFE_INTEGER;})), PreviewError);
+});
+
+test('the scanner rejects broken syntax inside skipped arrays and duplicate escaped table keys',async () => {
+  const original = triangle(m => { m.animations=[{name:'bad'}]; });
+  const replace = (a,b) => {
+    const copy = new Uint8Array(original.slice(0));
+    const offset = new TextDecoder().decode(copy).indexOf(a);
+    assert.ok(offset>=0);
+    assert.equal(a.length,b.length);
+    copy.set(new TextEncoder().encode(b), offset);
+    return copy.buffer;
+  };
+  await assert.rejects(openGLB(replace('"bad"','[0,] ')), PreviewError);
+  const buffer = replace('"animations"','"animatiOns"');
+  assert.equal((await openGLB(buffer)).animation,null);
+  const repeated = triangle(m => {m.extraTableHere = [];});
+  const src = new Uint8Array(repeated);
+  const key = new TextDecoder().decode(src).indexOf('"extraTableHere"');
+  src.set(new TextEncoder().encode('"\\u0061ccessors"'),key);
+  await assert.rejects(openGLB(repeated),PreviewError);
+});

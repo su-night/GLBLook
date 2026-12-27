@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { PreviewError, openGLB } from './source.js';
+import { createMotion } from './motion.js';
 
 const filters = {
   9728: THREE.NearestFilter, 9729: THREE.LinearFilter,
@@ -72,6 +73,12 @@ export async function loadModel(input) {
   gltf.scene.traverse(mesh => {
     if (!mesh.isMesh) return;
     const m = mesh.material;
+    if (doc.asset.generator?.includes('OpenGacha') && m.name === 'MAT_HairShadow' &&
+        !m.map && !mesh.geometry.attributes.uv) {
+      mesh.visible = false;
+      return;
+    }
+    if (file.animation) mesh.frustumCulled = false;
     if (special) {
       // This exporter stores shading masks, not display colors, in COLOR_0.
       m.vertexColors = false;
@@ -106,6 +113,7 @@ export async function loadModel(input) {
     release(model);
     throw new PreviewError('场景中没有可见的三角网格。');
   }
+  if (file.animation) model.motion = createMotion(file.animation, model, gltf.parser.associations);
   return model;
 }
 
@@ -175,7 +183,11 @@ export class Stage {
     this.model = model;
     if (!model) return;
     this.scene.add(model.root);
-    const { center, radius: r } = model;
+    this.updateLights();
+  }
+
+  updateLights() {
+    const { center, radius: r } = this.model;
     for (const light of [this.key, this.fill, this.rim]) {
       light.target.position.copy(center);
       light.target.updateMatrixWorld();
@@ -188,6 +200,7 @@ export class Stage {
 
   draw(pose) {
     if (!this.model) return;
+    if (this.model.motion) this.updateLights();
     const { renderer, scene, camera, key, rim, fill, sky } = this;
     const { center, radius, size, parts, special } = this.model;
     const { clientWidth: w, clientHeight: h } = renderer.domElement;

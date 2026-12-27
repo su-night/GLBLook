@@ -61,6 +61,7 @@ internal sealed class PreviewSession : IDisposable
     private WebView2 _browser;
     private FileSource _source;
     private bool _started;
+    private bool _loaded;
     private bool _reading;
     private bool _finished;
     private bool _disposed;
@@ -69,7 +70,7 @@ internal sealed class PreviewSession : IDisposable
     {
         _path = path;
         _context = context;
-        _timeout.Tick += (_, __) => Fail("模型加载超时，请重新打开预览。");
+        _timeout.Tick += (_, __) => ReadFailure("模型加载超时，请重新打开预览。");
     }
 
     internal async void Start()
@@ -162,7 +163,7 @@ internal sealed class PreviewSession : IDisposable
             var message = e.TryGetWebMessageAsString();
             _dispatcher.InvokeAsync(() => Serve(message));
         }
-        catch (ArgumentException) { Fail("预览页面的文件请求无效。"); }
+        catch (ArgumentException) { ReadFailure("预览页面的文件请求无效。"); }
     }
 
     private async void Serve(string message)
@@ -186,13 +187,24 @@ internal sealed class PreviewSession : IDisposable
                 return;
             }
 
-            if (message == "loaded" || message == "error")
+            if (message == "error" || message == "finished")
             {
-                // The page owns all data needed for further camera and lighting changes.
                 FinishReading();
                 _context.IsBusy = false;
                 return;
             }
+
+            // The static frame is ready. The viewer may still need this exact file
+            // for other clips, even after a long pause or a failed clip selection.
+            if (message == "loaded" && _source != null)
+            {
+                _loaded = true;
+                if (!_reading) _timeout.Stop();
+                _context.IsBusy = false;
+                return;
+            }
+            if (_loaded && (message == "animated" || message == "animation-error"))
+                return;
 
             var file = _source;
             if (file == null || _reading || message.Length > 32)
@@ -205,6 +217,7 @@ internal sealed class PreviewSession : IDisposable
                 throw new InvalidDataException("预览页面请求的文件范围无效。");
 
             _reading = true;
+            if (_loaded) _timeout.Start();
             var data = await Task.Run(() => file.ReadAsync(offset, count, token), token);
             if (_finished) return;
             if (web.Source != Page) throw new InvalidDataException("预览页面已更改。");
@@ -215,14 +228,14 @@ internal sealed class PreviewSession : IDisposable
             using (var output = shared.OpenStream()) output.Write(data, 0, count);
             web.PostSharedBufferToScript(shared, CoreWebView2SharedBufferAccess.ReadOnly, null);
             _reading = false;
-            // Limit idle time, not the total duration of a large, progressing preview.
+            // After the first frame only an outstanding read should time out.
             _timeout.Stop();
-            _timeout.Start();
+            if (!_loaded) _timeout.Start();
         }
         catch (Exception) when (_finished) { }
-        catch (InvalidDataException ex) { Fail(ex.Message); }
-        catch (NotImplementedException) { Fail("请更新 Microsoft Edge WebView2 运行时后再预览。"); }
-        catch (Exception) { Fail("无法读取模型，请检查文件是否完整且可访问。"); }
+        catch (InvalidDataException ex) { ReadFailure(ex.Message); }
+        catch (NotImplementedException) { ReadFailure("请更新 Microsoft Edge WebView2 运行时后再预览。"); }
+        catch (Exception) { ReadFailure("无法读取模型，请检查文件是否完整且可访问。"); }
     }
 
     // Open one file for the lifetime of the request. Never resolve a path supplied by JS.
@@ -279,6 +292,24 @@ internal sealed class PreviewSession : IDisposable
         _stop.Cancel();
         _source?.Dispose();
         _source = null;
+    }
+
+    private void ReadFailure(string message)
+    {
+        if (_finished) return;
+        if (!_loaded) { Fail(message); return; }
+
+        // Let the page retain its static scene and reject the pending animation read.
+        FinishReading();
+        try
+        {
+            var web = _browser?.CoreWebView2;
+            if (web?.Source == Page) web.PostWebMessageAsJson("{\"type\":\"read-error\"}");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException || ex is System.Runtime.InteropServices.COMException)
+        {
+            // The WebView has already closed or its process has exited.
+        }
     }
 
     private void Fail(string message)

@@ -46,6 +46,7 @@ struct Model {
     var parts: [Part]
     var images: [EmbeddedImage]
     var generator: String = ""
+    var motion: ModelMotion? = nil
     var triangleCount: Int { parts.reduce(0) { $0 + $1.indices.count / 3 } }
     var isSnowbreak: Bool { generator.contains("Snowbreak UE Viewer") }
 }

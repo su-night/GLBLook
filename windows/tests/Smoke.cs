@@ -35,28 +35,71 @@ public static class GlbSmoke {
     }
 
     private const int MiB = 1024 * 1024;
+    private const int MotionOffset = 128 * MiB;
+    private const int MeshOffset = 256 * MiB;
+    private const int BinLength = MeshOffset + 36 + 12 + 48 + 64;
 
     [DllImport("kernel32.dll")]
     private static extern bool DeviceIoControl(SafeFileHandle file, uint code, IntPtr input, uint inputLength,
         IntPtr output, uint outputLength, out uint returned, IntPtr overlapped);
 
-    private static void Triangle(string file) {
-        // Real metadata crosses the old 8 MiB limit. A large unused BIN interval
-        // separates the header from the 36 bytes actually needed for the mesh.
-        const int binOffset = 256 * MiB;
-        const int binLength = binOffset + 36;
-        const int extraLength = 9 * MiB;
-        const string prefix = "{\"asset\":{\"version\":\"2.0\",\"extras\":{\"comment\":\"";
-        string suffix = "\"}},\"buffers\":[{\"byteLength\":" + binLength.ToString(CultureInfo.InvariantCulture) +
-            "}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"byteOffset\":" +
-            binOffset.ToString(CultureInfo.InvariantCulture) +
-            "}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":3," +
-            "\"min\":[-1,-1,0],\"max\":[1,1,0]}],\"materials\":[{\"doubleSided\":true}]," +
-            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":0}]}]," +
-            "\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}";
-        int jsonLength = prefix.Length + extraLength + suffix.Length;
-        int alignedLength = (jsonLength + 3) & ~3;
+    // All the unused clips have real channels and zero-valued translation keys
+    // in the sparse part of BIN. Geometry, skin and idle keys follow their tables.
+    private static byte[] SceneJson() {
+        const int clips = 120, tracks = 420;
+        const int times = clips * tracks, motion = times + 1;
+        const int positions = motion + 1, joints = positions + 1, weights = joints + 1, bind = weights + 1;
+        var json = new StringBuilder();
+        void List(int count, Func<int,string> entry) {
+            for (int i = 0; i < count; i++) {
+                if (i > 0) json.Append(',');
+                json.Append(entry(i));
+            }
+        }
+        string View(int offset, int length) =>
+            $"{{\"buffer\":0,\"byteOffset\":{offset},\"byteLength\":{length}}}";
+        string Translation(int id) =>
+            $"{{\"bufferView\":{id},\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}}";
 
+        json.Append("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":").Append(BinLength)
+            .Append("}],\"bufferViews\":[");
+        List(times, i => View(i*24,24));
+        json.Append(',').Append(View(MotionOffset,8)).Append(',').Append(View(MotionOffset+8,24))
+            .Append(',').Append(View(MeshOffset,36)).Append(',').Append(View(MeshOffset+36,12))
+            .Append(',').Append(View(MeshOffset+48,48)).Append(',').Append(View(MeshOffset+96,64));
+        json.Append("],\"accessors\":[");
+        List(times,Translation);
+        json.Append(",{\"bufferView\":").Append(times).Append(",\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},")
+            .Append(Translation(motion))
+            .Append(",{\"bufferView\":").Append(positions).Append(",\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[-1,-1,0],\"max\":[1,1,0]}")
+            .Append(",{\"bufferView\":").Append(joints).Append(",\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"}")
+            .Append(",{\"bufferView\":").Append(weights).Append(",\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}")
+            .Append(",{\"bufferView\":").Append(bind).Append(",\"componentType\":5126,\"count\":1,\"type\":\"MAT4\"}]");
+
+        json.Append(",\"animations\":[{\"name\":\"Idle_Loop\",\"samplers\":[{\"input\":").Append(times)
+            .Append(",\"output\":").Append(motion)
+            .Append("}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}}]}");
+        for (int c = 0; c < clips; c++) {
+            json.Append(",{\"name\":\"Extra_").Append(c).Append("\",\"samplers\":[");
+            List(tracks,i => $"{{\"input\":{times},\"output\":{c*tracks+i}}}");
+            json.Append("],\"channels\":[");
+            List(tracks,i => $"{{\"sampler\":{i},\"target\":{{\"node\":{i+2},\"path\":\"translation\"}}}}");
+            json.Append("]}");
+        }
+        json.Append("],\"materials\":[{\"doubleSided\":true}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":")
+            .Append(positions).Append(",\"JOINTS_0\":").Append(joints).Append(",\"WEIGHTS_0\":").Append(weights)
+            .Append("},\"material\":0}]}],\"skins\":[{\"joints\":[1],\"inverseBindMatrices\":").Append(bind)
+            .Append("}],\"nodes\":[{\"name\":\"Triangle\",\"mesh\":0,\"skin\":0},{\"name\":\"Root\"},");
+        List(tracks,i => $"{{\"name\":\"Helper_{i}\"}}");
+        json.Append("],\"scenes\":[{\"nodes\":[");
+        List(tracks+2,i => i.ToString(CultureInfo.InvariantCulture));
+        json.Append("]}],\"scene\":0}");
+        while (json.Length % 4 != 0) json.Append(' ');
+        return Encoding.ASCII.GetBytes(json.ToString());
+    }
+
+    private static void Triangle(string file) {
+        var json = SceneJson();
         using (var stream = File.Create(file))
         using (var writer = new BinaryWriter(stream)) {
             const uint setSparse = 0x000900C4; // FSCTL_SET_SPARSE on the test file only.
@@ -64,17 +107,21 @@ public static class GlbSmoke {
                 Console.WriteLine("Sparse files unavailable, using a regular file.");
             writer.Write(0x46546C67);
             writer.Write(2);
-            writer.Write(28 + alignedLength + binLength);
-            writer.Write(alignedLength);
+            writer.Write(28 + json.Length + BinLength);
+            writer.Write(json.Length);
             writer.Write(0x4E4F534A);
-            writer.Write(Encoding.ASCII.GetBytes(prefix));
-            var block = Encoding.ASCII.GetBytes(new string('x', 65536));
-            for (int i = 0; i < extraLength; i += block.Length) writer.Write(block);
-            writer.Write(Encoding.ASCII.GetBytes(suffix.PadRight(suffix.Length + alignedLength - jsonLength)));
-            writer.Write(binLength);
+            writer.Write(json);
+            writer.Write(BinLength);
             writer.Write(0x004E4942);
-            stream.Seek(binOffset, SeekOrigin.Current);
-            foreach (var n in new float[]{-1,-1,0,1,-1,0,0,1,0}) writer.Write(n);
+            long start = stream.Position;
+            stream.Position = start + MotionOffset;
+            foreach (var n in new float[]{0,1, 0,0,0, 0.35f,0.1f,0}) writer.Write(n);
+            stream.Position = start + MeshOffset;
+            foreach (var n in new float[]{-1,-1,0, 1,-1,0, 0,1,0}) writer.Write(n);
+            writer.Write(new byte[12]);
+            for (int i = 0; i < 3; i++)
+                foreach (var n in new float[]{1,0,0,0}) writer.Write(n);
+            for (int i = 0; i < 16; i++) writer.Write(i % 5 == 0 ? 1f : 0f);
         }
     }
 
@@ -88,8 +135,9 @@ public static class GlbSmoke {
                                   ShowInTaskbar=false, ShowActivated=false };
         var frame = new DispatcherFrame();
         string result = "timeout waiting for WebView2 initialization";
-        bool ready = false;
+        bool ready = false, loaded = false, animationRead = false;
         long fileSize = new FileInfo(file).Length;
+        long motionStart = fileSize - BinLength + MotionOffset;
         long requested = 0;
         bool readTail = false;
         var timer = new DispatcherTimer { Interval=TimeSpan.FromSeconds(25) };
@@ -123,11 +171,14 @@ public static class GlbSmoke {
                         }
                         requested += length;
                         readTail |= offset + length == fileSize;
+                        if (loaded && offset <= motionStart && offset + length > motionStart)
+                            animationRead = true;
                         return;
                     }
                     Console.WriteLine("Viewer: " + text);
                     if (text == "ready") { ready=true; result="waiting for GLB"; return; }
-                    result = ready && text == "loaded" ? "OK" : "viewer: "+text;
+                    if (ready && text == "loaded") { loaded=true; result="waiting for animation"; return; }
+                    result = loaded && text == "animated" ? "OK" : "viewer: "+text;
                     frame.Continue=false;
                 };
             };
@@ -138,8 +189,8 @@ public static class GlbSmoke {
             window.Dispatcher.BeginInvoke(new Action(() => viewer.View(file,context)));
             Dispatcher.PushFrame(frame);
             Console.WriteLine("Requested {0} of {1} bytes", requested, fileSize);
-            if (result == "OK" && (!readTail || requested < 9 * MiB || requested >= 32 * MiB))
-                return "Expected metadata and distant geometry without streaming the entire model.";
+            if (result == "OK" && (!readTail || !animationRead || requested < 9 * MiB || requested >= 32 * MiB))
+                return "Expected distant geometry and post-load animation reads without streaming the whole file.";
             return result;
         } finally {
             timer.Stop();

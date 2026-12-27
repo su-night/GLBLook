@@ -57,7 +57,7 @@ import ImageIO
             try autoreleasepool {
                 let url = URL(fileURLWithPath: argument)
                 let start = Date()
-                let model = try GLB.load(url)
+                var model = try GLB.load(url, playback: true)
                 let parsed = Date()
                 let scene = try Scene(model)
                 let ready = Date()
@@ -96,6 +96,16 @@ import ImageIO
                         try checkLighting(scene, pose: detail, expectChange: false)
                     }
                 }
+                if let motion = scene.motion, let index = motion.preferred {
+                    let take = try Take(clip: motion.load(index), basis: scene.home.basis, device: scene.gpu.device)
+                    for i in 0...1 {
+                        try scene.display(take.render(at: Float(i) * take.clip.duration * 0.5))
+                        try save("motion-\(i)", scene.image(width: 640, height: 680, pose: scene.home))
+                    }
+                    try scene.display(nil)
+                    print("Selectable clips:",motion.names.count,"default:",index+1)
+                }
+                model.preparePoster()
                 let thumb = try Scene(model, thumbnail: true)
                 try save("thumb", thumb.image(width: 256, height: 256, pose: thumb.home, clear: true))
             }

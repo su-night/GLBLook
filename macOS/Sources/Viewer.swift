@@ -127,20 +127,29 @@ private final class Canvas: MTKView {
 
 final class Viewer: NSView {
     private var canvas: Canvas?
+    private var playback: Playback?
+
+    func suspendPlayback(_ paused: Bool) { playback?.suspend(paused) }
+
+    private func closePlayback() {
+        playback?.stop()
+        playback?.bar.removeFromSuperview()
+        playback = nil
+    }
     private let bar = NSView()
-    private let choices = NSSegmentedControl(labels: ["材质", "原色", "素模", "线框"], trackingMode: .selectOne, target: nil, action: nil)
-    private let lighting = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let choices = PreviewModes(labels: ["材质", "原色", "素模", "线框"], trackingMode: .selectOne, target: nil, action: nil)
+    private let lighting = PreviewMenu(frame: .zero, pullsDown: false)
     private let zoomLabel = NSTextField(labelWithString: "100%")
     private let message = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
     private let info = NSTextField(labelWithString: "")
-    private let reset = NSButton()
-    private let rotateLeft = NSButton()
-    private let rotateRight = NSButton()
-    private let background = NSButton()
-    private let details = NSButton()
-    private let minus = NSButton()
-    private let plus = NSButton()
+    private let reset = PreviewButton()
+    private let rotateLeft = PreviewButton()
+    private let rotateRight = PreviewButton()
+    private let background = PreviewButton()
+    private let details = PreviewButton()
+    private let minus = PreviewButton()
+    private let plus = PreviewButton()
     private var current: Task<Scene, Error>?
 
     override init(frame: NSRect) {
@@ -218,7 +227,9 @@ final class Viewer: NSView {
         let w = bounds.width, h = bounds.height
         let stacked = w < 420
         let bottom: CGFloat = bar.isHidden ? 0 : (stacked ? 86 : 50)
-        let area = NSRect(x: 0, y: bottom, width: w, height: max(1,h-bottom))
+        let controls = bottom + (playback == nil ? 0 : 44)
+        playback?.bar.frame = NSRect(x: 0, y: bottom, width: w, height: 44)
+        let area = NSRect(x: 0, y: controls, width: w, height: max(1,h-controls))
         if canvas?.frame != area {
             canvas?.frame = area
             canvas?.needsDisplay = true
@@ -267,6 +278,7 @@ final class Viewer: NSView {
 
     func load(_ url: URL) async {
         current?.cancel()
+        closePlayback()
         canvas?.removeFromSuperview()
         canvas = nil
         bar.isHidden = true
@@ -275,7 +287,7 @@ final class Viewer: NSView {
         spinner.startAnimation(nil)
         lookLog.notice("Preparing GLB")
         let job = Task.detached(priority: .userInitiated) {
-            try autoreleasepool { try Scene(GLB.load(url)) }
+            try autoreleasepool { try Scene(GLB.load(url, playback: true)) }
         }
         current = job
         let result = await withTaskCancellationHandler(operation: { await job.result }, onCancel: { job.cancel() })
@@ -304,11 +316,19 @@ final class Viewer: NSView {
             needsLayout = true
             layoutSubtreeIfNeeded()
             viewport.needsDisplay = true
+            if let motion = scene.motion, !motion.names.isEmpty {
+                let player = Playback(scene, motion) { [weak viewport] in viewport?.needsDisplay = true }
+                playback = player
+                addSubview(player.bar)
+                needsLayout = true
+                player.start()
+            }
         case let .failure(error): showError(error)
         }
     }
 
     private func showError(_ error: Error) {
+        closePlayback()
         canvas?.removeFromSuperview()
         canvas = nil
         bar.isHidden = true

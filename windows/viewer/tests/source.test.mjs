@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readHeader, receiver, MAX_BYTES, PreviewError } from '../source.js';
+import { openGLB, MAX_BYTES, JSON_LIMIT, PreviewError } from '../source.js';
+import { connect, CHUNK } from '../bridge.js';
 
 function triangle(edit = () => {}) {
   const model = {
@@ -23,53 +24,141 @@ function triangle(edit = () => {}) {
   return out;
 }
 
-test('embedded GLB and exporter detection', () => {
-  assert.deepEqual(readHeader(triangle()), { special: false, images: 0 });
+test('embedded GLB and exporter detection', async () => {
+  const file = await openGLB(triangle());
+  assert.equal(file.special, false);
+  assert.equal(file.images, 0);
   const sample = triangle(m => { m.asset.generator = 'Snowbreak UE Viewer exports'; });
-  assert.equal(readHeader(sample).special, true);
+  assert.equal((await openGLB(sample)).special, true);
 });
 
-test('external buffers, images, and unsupported compressed assets are rejected', () => {
+test('external buffers, images, and unsupported compressed assets are rejected', async () => {
   for (const uri of ['https://invalid.example/test.png', '../test.png', 'file:///C:/test.png', 'data:image/png;base64,AA==']) {
-    assert.throws(() => readHeader(triangle(m => { m.buffers[0].uri = uri; })), PreviewError);
-    assert.throws(() => readHeader(triangle(m => { m.images = [{ uri }]; })), PreviewError);
+    await assert.rejects(openGLB(triangle(m => { m.buffers[0].uri = uri; })), PreviewError);
+    await assert.rejects(openGLB(triangle(m => { m.images = [{ uri }]; })), PreviewError);
   }
-  assert.throws(() => readHeader(triangle(m => { m.extensionsRequired = ['KHR_draco_mesh_compression']; })), PreviewError);
+  await assert.rejects(openGLB(triangle(m => { m.extensionsRequired = ['KHR_draco_mesh_compression']; })), PreviewError);
 });
 
-test('truncated chunks, cyclic nodes, oversized data, and invalid views are rejected', () => {
-  assert.throws(() => readHeader(triangle().slice(0, -1)), PreviewError);
-  assert.throws(() => readHeader(triangle(m => { m.nodes[0].children = [0]; })), PreviewError);
-  assert.throws(() => readHeader(triangle(m => { m.accessors[0].count = 8_000_000; })), PreviewError);
-  assert.throws(() => readHeader(triangle(m => { m.bufferViews[0].byteOffset = 4; })), PreviewError);
+test('truncated chunks, cyclic nodes, oversized data, and invalid views are rejected', async () => {
+  await assert.rejects(openGLB(triangle().slice(0, -1)), PreviewError);
+  await assert.rejects(openGLB(triangle(m => { m.nodes[0].children = [0]; })), PreviewError);
+  await assert.rejects(openGLB(triangle(m => { m.accessors[0].count = 8_000_000; })), PreviewError);
+  await assert.rejects(openGLB(triangle(m => { m.bufferViews[0].byteOffset = 4; })), PreviewError);
+  await assert.rejects(openGLB({size: MAX_BYTES+1}), PreviewError);
+  const header = triangle().slice(0,20);
+  const words = new Uint32Array(header);
+  words[2] = JSON_LIMIT + 1024;
+  words[3] = JSON_LIMIT + 4;
+  await assert.rejects(openGLB({size: words[2], read: () => header}), /64 MiB/);
 });
 
-test('bridge decodes independently padded chunks and checks their combined length', () => {
-  const output = [], errors = [];
-  const receive = receiver(buffer => output.push(new Uint8Array(buffer)), error => errors.push(error));
-  receive({ type: 'begin', size: MAX_BYTES+1 });
-  receive({ type: 'begin', size: 8 });
-  receive({ type: 'chunk', data: 'AQI=' });
-  receive({ type: 'end' });
-  receive({ type: 'begin', size: 1 });
-  receive({ type: 'chunk', data: 'AQI=' });
-  receive({ type: 'end' });
-  assert.equal(errors.length, 3);
-  assert.equal(output.length, 0);
-  receive({ type: 'begin', size: 3 });
-  receive({ type: 'chunk', data: 'AQI=' });
-  receive({ type: 'chunk', data: 'Aw==' });
-  receive({ type: 'end' });
-  assert.deepEqual(output, [Uint8Array.of(1,2,3)]);
+function webview(size, fetchRange) {
+  const handlers = {};
+  const stats = { requested: 0, released: 0, calls: 0 };
+  let source, busy = false;
+  const web = {
+    addEventListener(type, fn) { handlers[type] = fn; },
+    postMessage(text) {
+      if (text === 'ready') return;
+      assert.equal(busy, false);
+      busy = true;
+      const [, offset, count] = text.split(':').map(Number);
+      assert.ok(count <= CHUNK && count > 0 && offset >= 0 && offset + count <= size);
+      stats.requested += count;
+      stats.calls++;
+      queueMicrotask(() => handlers.sharedbufferreceived({getBuffer: () => fetchRange(offset, count)}));
+    },
+    releaseBuffer(buffer) {
+      // Invalidate the host mapping immediately, as WebView2 does after release.
+      structuredClone(buffer, {transfer: [buffer]});
+      stats.released++;
+      busy = false;
+    }
+  };
+  connect(web, value => { source = value; }, error => { throw error; });
+  handlers.message({data: { type: 'source', size }});
+  return { source, stats };
+}
+
+test('9 MiB JSON and geometry above signed 32-bit offsets read without allocating the whole GLB', async () => {
+  const gap = 2 ** 31;
+  const small = triangle(m => {
+    m.asset.extras = { text: 'x'.repeat(9 * 1024 * 1024) };
+    m.accessors[0].byteOffset = gap;
+    m.bufferViews[0].byteLength += gap;
+    m.buffers[0].byteLength += gap;
+  });
+  const size = small.byteLength + gap;
+  const view = new DataView(small);
+  view.setUint32(8, size, true);
+  view.setUint32(small.byteLength - 44, gap + 36, true);
+  const { source, stats } = webview(size, (start,count) => {
+    if (start >= size - 36) return small.slice(start - gap, start - gap + count);
+    const bytes = new Uint8Array(count);
+    const end = Math.min(start+count,small.byteLength-36);
+    if (start < end) bytes.set(new Uint8Array(small, start, end-start));
+    return bytes.buffer;
+  });
+  const file = await openGLB(source);
+  const geometry = await file.loadBufferView(file.doc.accessors[0].bufferView);
+  assert.deepEqual([...new Float32Array(geometry)], [-1,-1,0,1,-1,0,0,1,0]);
+  assert.ok(stats.requested < 11 * 1024 * 1024);
+  assert.equal(stats.released,stats.calls);
+  assert.throws(() => file.loadBufferView(0), /384 MiB/);
 });
 
-test('declared texture dimensions must fit the decoded pixel budget', () => {
-  const image = triangle(m => { m.images = [{ bufferView: 0, mimeType: 'image/png' }]; });
-  const png = new DataView(image, image.byteLength - 36);
+test('range bridge serializes concurrent requests, releases buffers, rejects bad lengths', async () => {
+  const {source,stats} = webview(CHUNK * 5, (start,count) => new Uint8Array(count).fill(start % 251).buffer);
+  const [a,b] = await Promise.all([source.read(2, CHUNK+50), source.read(CHUNK*4,90)]);
+  assert.equal(new Uint8Array(a)[CHUNK], (CHUNK+2)%251);
+  assert.equal(new Uint8Array(b)[7], (CHUNK*4)%251);
+  assert.equal(stats.calls,3);
+  assert.equal(stats.released,3);
+  await assert.rejects(source.read(-1,2),PreviewError);
+  await assert.rejects(source.read(CHUNK*5,1),PreviewError);
+  const broken = webview(CHUNK,(start,count) => new ArrayBuffer(count-1));
+  await assert.rejects(broken.source.read(0,32),PreviewError);
+  assert.equal(broken.stats.released,1);
+});
+
+test('image allocation adapts to multiple large maps; oversized images are skipped', async () => {
+  const image = triangle(m => {
+    m.images = Array.from({length: 12}, () => ({ bufferView: 0, mimeType: 'image/png' }));
+  });
+  const png = new DataView(image, image.byteLength-36);
   png.setUint32(0,0x89504e47);
-  png.setUint32(16,32);
-  png.setUint32(20,48);
-  assert.equal(readHeader(image).images, 1);
+  png.setUint32(16,4096);
+  png.setUint32(20,4096);
+  const model = await openGLB(image);
+  const {options} = await model.loadImage(0);
+  assert.equal(options.resizeWidth,undefined); // Unused images do not cost any budget.
+  png.setUint32(16,8192);
+  const scaled = await model.loadImage(1);
+  assert.equal(scaled.options.resizeWidth,4096);
+  assert.equal(scaled.options.resizeHeight,2048);
   png.setUint32(20,65535);
-  assert.throws(() => readHeader(image), PreviewError);
+  assert.equal(await model.loadImage(2),null);
+  assert.deepEqual(model.stats,{reduced:1, skipped:1});
+});
+
+test('JSON structural limits ignore delimiters and escaped quotes in strings', async () => {
+  const largeName = triangle(m => { m.asset.extras = '["{'.repeat(101_000); });
+  assert.equal((await openGLB(largeName)).images,0);
+  const nested = triangle(m => { m.extras = Array.from({length: 100_001}, () => ({})); });
+  await assert.rejects(openGLB(nested), /结构过于复杂/);
+});
+
+test('only the default scene and its referenced image headers are needed', async () => {
+  const data = triangle(m => {
+    m.scenes.push({nodes:[1]});
+    m.nodes.push({mesh: 1});
+    m.meshes.push({primitives:[{attributes:{POSITION:0},material:0}]});
+    m.images = [{bufferView:0,mimeType:'image/png'}]; // Invalid but only in the other scene.
+    m.textures = [{source:0}];
+    m.materials = [{pbrMetallicRoughness:{baseColorTexture:{index:0}}}];
+  });
+  const result = await openGLB(data);
+  assert.deepEqual(result.doc.scenes,[{nodes:[0]}]);
+  assert.equal(result.stats.skipped,0);
 });

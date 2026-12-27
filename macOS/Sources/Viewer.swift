@@ -261,7 +261,8 @@ final class Viewer: NSView {
         zoomLabel.isHidden = !showPercent
         background.isHidden = w < 310
         choices.isHidden = w < 250
-        info.frame = NSRect(x: 16, y: h-129, width: min(184,max(1,w-32)), height: 112)
+        let infoHeight = CGFloat(32 + 17 * info.stringValue.components(separatedBy: "\n").count)
+        info.frame = NSRect(x: 16, y: h-infoHeight-16, width: min(190,max(1,w-32)), height: infoHeight)
     }
 
     func load(_ url: URL) async {
@@ -293,7 +294,12 @@ final class Viewer: NSView {
             choices.selectedSegment = 0
             lighting.selectItem(withTag: viewport.pose.lighting.rawValue)
             updateLightingControl()
-            info.stringValue = "\n\(scene.triangles.formatted()) 个三角形\n\(scene.images) 张贴图\n\n拖动旋转   ·   滚动缩放\n⇧ 拖动平移   ·   点取景框复位"
+            var lines = ["", "\(scene.triangles.formatted()) 个三角形", "\(scene.images) 张贴图"]
+            if scene.reducedTextures > 0 { lines.append("已缩小 \(scene.reducedTextures) 张贴图") }
+            if scene.skippedTextures > 0 { lines.append("已跳过 \(scene.skippedTextures) 张超大贴图") }
+            lines += ["", "拖动旋转   ·   滚动缩放", "⇧ 拖动平移   ·   点取景框复位"]
+            info.stringValue = lines.joined(separator: "\n")
+            info.isHidden = scene.skippedTextures == 0
             updateZoom()
             needsLayout = true
             layoutSubtreeIfNeeded()

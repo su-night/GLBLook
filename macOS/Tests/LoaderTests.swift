@@ -6,7 +6,7 @@ enum LoaderTests {
     typealias JSON = [String: Any]
 
     // Interleaved float positions and unorm8 colors, in the second scene only.
-    static func triangle(indexed: Bool = false, edit: (inout JSON) -> Void = { _ in }) throws -> Data {
+    static func triangleParts(indexed: Bool = false) -> (JSON, Data) {
         var bin = Data()
         for (x, y) in [(0, 0), (1, 0), (0, 1)] {
             for f in [Float(x), Float(y), 0] { bin.appendWord(f.bitPattern) }
@@ -33,26 +33,100 @@ enum LoaderTests {
             ["translation": [3, 4, 5], "children": [2]],
             ["mesh": 0, "rotation": [0, h, 0, h], "scale": [2, 3, 1]]
         ]
-        var doc: JSON = [
+        let doc: JSON = [
             "asset": ["version": "2.0"], "scene": 1, "scenes": [["nodes": [0]], ["nodes": [1]]],
             "nodes": nodes, "meshes": [["primitives": [primitive]]],
             "buffers": [["byteLength": bin.count]], "bufferViews": views, "accessors": accessors
         ]
+        return (doc, bin)
+    }
+
+    static func triangle(indexed: Bool = false, edit: (inout JSON) -> Void = { _ in }) throws -> Data {
+        var (doc, bin) = triangleParts(indexed: indexed)
         edit(&doc)
         return try container(doc, bin)
     }
 
-    static func container(_ doc: JSON, _ bin: Data) throws -> Data {
+    static func containerHeader(_ doc: JSON, binLength: Int) throws -> Data {
         var json = try JSONSerialization.data(withJSONObject: doc, options: .sortedKeys)
         while !json.count.isMultiple(of: 4) { json.append(0x20) }
         var data = Data()
-        for word: UInt32 in [0x46546C67, 2, UInt32(28 + json.count + bin.count),
+        for word: UInt32 in [0x46546C67, 2, UInt32(28 + json.count + binLength),
                              UInt32(json.count), 0x4E4F534A] { data.appendWord(word) }
         data.append(json)
-        data.appendWord(UInt32(bin.count))
+        data.appendWord(UInt32(binLength))
         data.appendWord(0x004E4942)
+        return data
+    }
+
+    static func container(_ doc: JSON, _ bin: Data) throws -> Data {
+        var data = try containerHeader(doc, binLength: bin.count)
         data.append(bin)
         return data
+    }
+
+    static func checkLargeFiles() throws {
+        let mib = 1024 * 1024
+        let manager = FileManager.default
+        let dir = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: dir) }
+        let sparse = try dir.resourceValues(forKeys: [.volumeSupportsSparseFilesKey]).volumeSupportsSparseFiles == true
+        // Never materialize a multi-GiB test file on a volume without sparse support.
+        let gap = sparse ? 2048 * mib : 0
+        let url = dir.appendingPathComponent("large.glb")
+        let (base, bin) = triangleParts()
+        var doc = base
+        doc["extras"] = ["notes": String(repeating: "x", count: 9 * mib)]
+        doc["buffers"] = [["byteLength": gap + bin.count]]
+        var views: [JSON] = [["buffer": 0, "byteOffset": gap, "byteLength": bin.count, "byteStride": 16]]
+        if sparse {
+            // No material uses this large image. Loading geometry must not copy or decode it.
+            views.append(["buffer": 0, "byteLength": 160 * mib])
+            doc["images"] = [["bufferView": 1, "mimeType": "image/png"] as JSON]
+        }
+        doc["bufferViews"] = views
+        let header = try containerHeader(doc, binLength: gap + bin.count)
+        try header.write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.seek(toOffset: UInt64(header.count + gap))
+        try file.write(contentsOf: bin)
+        let model = try GLB.load(url)
+        precondition(model.triangleCount == 1 && model.images.count == (sparse ? 1 : 0))
+        precondition(simd_distance(model.parts[0].vertices[1].position, [3, 4, 3]) < 0.0001, "文件尾部几何读取错误")
+        precondition(model.parts[0].vertices[2].color.x == 1)
+
+        func reject(_ reason: String, containing expected: String = "") {
+            do {
+                _ = try GLB.load(url)
+                preconditionFailure("错误接受了无效输入「\(reason)」")
+            } catch {
+                precondition(expected.isEmpty || error.localizedDescription.contains(expected), error.localizedDescription)
+            }
+        }
+        try file.truncate(atOffset: UInt64(header.count + gap + bin.count - 4))
+        reject("文件长度与文件头不符")
+        if sparse {
+            do {
+                try model.images[0].verify()
+                preconditionFailure("贴图加载前没有发现文件被截断")
+            } catch { precondition(!error.localizedDescription.isEmpty) }
+            // Over-limit chunks must fail before the decoder touches the sparse body.
+            let jsonSize = UInt32(64 * mib + 4)
+            var oversized = Data()
+            for word: UInt32 in [0x46546C67, 2, 20 + jsonSize, jsonSize, 0x4E4F534A] {
+                oversized.appendWord(word)
+            }
+            try file.truncate(atOffset: 0)
+            try file.seek(toOffset: 0)
+            try file.write(contentsOf: oversized)
+            try file.truncate(atOffset: UInt64(20 + jsonSize))
+            reject("场景描述超过 64 MiB", containing: "64")
+            try file.truncate(atOffset: UInt64(UInt32.max) + 1)
+            reject("文件长度超过 UInt32", containing: "4 GiB")
+        }
+        print(sparse ? "9 MiB 场景描述、2 GiB 尾部几何、未用贴图及长度边界检查通过" : "9 MiB 场景描述检查通过，当前磁盘不支持稀疏文件")
     }
 
     // A mesh translated independently from its skeleton. Using only joint transforms,
@@ -88,13 +162,41 @@ enum LoaderTests {
             "buffers": [["byteLength": bin.count]], "bufferViews": views, "accessors": accessors
         ]
         let model = try GLB.decode(container(doc, bin))
+        // The input Data has gone out of scope. Its lazily loaded image must still
+        // be valid, with reads clipped to the image's own declared range.
+        var bytes = [UInt8](repeating: 0, count: 8)
+        let copied = bytes.withUnsafeMutableBytes { raw in
+            model.images[0].read(at: 1, to: raw.baseAddress!, count: raw.count)
+        }
+        precondition(copied == 3 && bytes == [0x50,0x4E,0x47,0,0,0,0,0])
         let v = model.parts[0].vertices[0]
         precondition(simd_distance(v.position, [0, 2.5, 0]) < 0.0001, "混合蒙皮或逆绑定矩阵错误")
         precondition(simd_distance(v.tangent, [1, 0, 0, 1]) < 0.0001, "缺失切线生成错误")
     }
 
+    static func checkTextureBudget() {
+        typealias Input = TexturePlan.Input
+        let mixed: [Int: Input] = [0: .init(width: 2048, height: 2048, variants: 2),
+                                   1: .init(width: 64, height: 16, variants: 1)]
+        let ordinary = TexturePlan(mixed, thumbnail: false)
+        precondition(ordinary.reduced == 0 && ordinary.skipped == 0)
+        var large = mixed
+        for id in 2..<62 { large[id] = .init(width: 4096, height: 3072, variants: id % 2 + 1) }
+        large[62] = .init(width: 8193, height: 8193, variants: 1)
+        large[63] = .init(width: Int.max, height: Int.max, variants: 1)
+        for thumbnail in [true,false] {
+            let plan = TexturePlan(large, thumbnail: thumbnail)
+            let pixels = plan.sides.reduce(0) { $0 + large[$1.key]!.pixels(at: $1.value) }
+            precondition(plan.sides[1] == 64 && plan.reduced > 0 && plan.skipped == 2)
+            precondition(pixels <= plan.limit && plan.sides.values.allSatisfy { $0 > 0 && $0 <= (thumbnail ? 512 : 4096) })
+        }
+        print("贴图自动降采样和超大源图跳过检查通过")
+    }
+
     static func checkFixtures() throws {
+        checkTextureBudget()
         try checkSkin()
+        try checkLargeFiles()
         let valid = try triangle()
         let model = try GLB.decode(valid)
         precondition(model.parts.count == 1 && model.triangleCount == 1, "默认场景错误")
@@ -117,6 +219,9 @@ enum LoaderTests {
         reject("截断文件头", valid.prefix(10))
         reject("截断二进制块", valid.dropLast(4))
         reject("索引越界", try triangle(indexed: true))
+        reject("缓冲区偏移溢出", try triangle { doc in
+            doc["bufferViews"] = [["buffer": 0, "byteOffset": Int.max, "byteLength": 48, "byteStride": 16]]
+        })
         for (field, value) in [("byteOffset", -1), ("byteOffset", Int.max), ("count", Int.max)] {
             reject("\(field) = \(value)", try triangle { doc in
                 var items = doc["accessors"] as! [JSON]

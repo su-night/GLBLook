@@ -30,7 +30,7 @@ dotnet build QuickLook.Plugin.GLBLook.csproj -c Release --no-restore -p:PackageQ
 
 产物为 `dist/QuickLook.Plugin.GLBLook.qlplugin`。插件以 .NET Framework 4.6.2 为目标，使用 AnyCPU，包内含 x86、x64 和 ARM64 的 WebView2 加载器。QuickLook.Common 由宿主提供。加载器的架构覆盖范围不等同于实际设备验证范围。
 
-在有桌面环境的 Windows 上可用以下命令测试构建出的插件。测试程序解压本地安装包，用 QuickLook SDK 创建预览上下文，并在独立 WPF 窗口中验证合成三角形的加载。无需注册插件或提供模型。实际资源管理器快捷键仍需在 QuickLook 宿主中验证。
+在有桌面环境的 Windows 上可用以下命令测试构建出的插件。测试程序解压本地安装包，用 QuickLook SDK 创建预览上下文，并在独立 WPF 窗口中加载约 265 MiB 的合成文件，检查能否读取约 9 MiB 的 JSON 和文件末尾的网格，且传输量低于 32 MiB。无需注册插件或提供模型。实际资源管理器快捷键仍需在 QuickLook 宿主中验证。
 
 ```powershell
 dotnet restore tests/Smoke.csproj --locked-mode
@@ -40,7 +40,8 @@ dotnet build tests/Smoke.csproj -c Release --no-restore
 
 ## 渲染与限制
 
-- C# 宿主在后台读取单个本地模型，分段传给 WebView2。Three.js 与脚本编译进本地页面，预览不依赖 CDN。不会把模型所在的文件夹映射给页面。
+- C# 宿主持有选中文件的只读句柄，预览页请求需要的区间。WebView2 每次通过只读共享内存传输最多 4 MiB。Three.js 与脚本编译进本地页面，预览不依赖 CDN。不会把模型所在的文件夹映射给页面。
 - 支持带内嵌 PNG、JPEG 或 WebP 的 GLB 文件和默认骨骼姿态。暂不播放动画，不支持外部资源、稀疏访问器、Draco、meshopt、KTX2 和 GPU 实例化。贴图和透明度可能与原创作工具存在差异。
-- 预览上限为 256 MiB 文件、8 MiB JSON、150 万顶点、200 万三角形，单张贴图边长最多 8192 像素，贴图合计最多 67,108,864 像素。
+- GLB 2.0 容器使用 32 位长度，文件须小于 4 GiB。场景描述 JSON 最多 64 MiB。复杂度限制包括 150 万顶点、200 万三角形、5 万节点和 256 张贴图。实际加载的几何与骨骼缓冲区合计最多 384 MiB。
+- 优先保留小贴图的分辨率。预览贴图最长边 4096 像素，合计预算为 50,331,648 像素。单张贴图的压缩数据超过 256 MiB、单边超过 16384 像素或源图超过 67,108,864 像素时，保留网格并跳过该图。信息面板会显示降采样和跳过的数量。
 - 依赖 [QuickLook.Common](https://www.nuget.org/packages/QuickLook.Common/4.6.0)、[WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4078.44) 和 [Three.js](https://github.com/mrdoob/three.js)。构建使用 [esbuild](https://esbuild.github.io/)。随包再分发的依赖声明位于插件内的 `licenses` 目录。

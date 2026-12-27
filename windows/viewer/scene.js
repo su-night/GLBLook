@@ -1,30 +1,72 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { PreviewError, readHeader } from './source.js';
+import { PreviewError, openGLB } from './source.js';
 
-export async function loadModel(buffer) {
-  const { special, images } = readHeader(buffer);
+const filters = {
+  9728: THREE.NearestFilter, 9729: THREE.LinearFilter,
+  9984: THREE.NearestMipmapNearestFilter, 9985: THREE.LinearMipmapNearestFilter,
+  9986: THREE.NearestMipmapLinearFilter, 9987: THREE.LinearMipmapLinearFilter
+};
+const wrapping = { 33071: THREE.ClampToEdgeWrapping, 33648: THREE.MirroredRepeatWrapping };
+
+function localAssets(parser, file) {
+  const cache = new Map();
+  let queue = Promise.resolve();
+  async function decode(id) {
+    const image = await file.loadImage(id);
+    if (!image) return null;
+    const blob = new Blob([image.data], { type: image.mime });
+    const bitmap = await createImageBitmap(blob, image.options);
+    const texture = new THREE.Texture(bitmap);
+    texture.flipY = false;
+    texture.needsUpdate = true;
+    return texture;
+  }
+  return {
+    name: 'GLBLook',
+    loadBufferView: file.loadBufferView,
+    async loadTexture(index) {
+      const def = file.doc.textures[index];
+      const id = def.source;
+      // Decoding one image at a time keeps transient PNG/bitmap allocations bounded.
+      if (!cache.has(id)) {
+        const work = queue.then(() => decode(id));
+        cache.set(id, work);
+        queue = work.then(() => undefined, () => undefined);
+      }
+      const source = await cache.get(id);
+      if (!source) return null;
+      const texture = source.clone();
+      const sampler = file.doc.samplers?.[def.sampler] ?? {};
+      texture.name = def.name || file.doc.images[id].name || '';
+      texture.magFilter = filters[sampler.magFilter] ?? THREE.LinearFilter;
+      texture.minFilter = filters[sampler.minFilter] ?? THREE.LinearMipmapLinearFilter;
+      texture.wrapS = wrapping[sampler.wrapS] ?? THREE.RepeatWrapping;
+      texture.wrapT = wrapping[sampler.wrapT] ?? THREE.RepeatWrapping;
+      texture.generateMipmaps = ![THREE.NearestFilter, THREE.LinearFilter].includes(texture.minFilter);
+      parser.associations.set(texture, { textures: index });
+      return texture;
+    }
+  };
+}
+
+export async function loadModel(input) {
+  const file = await openGLB(input);
+  const { doc, special, images, stats } = file;
   const manager = new THREE.LoadingManager();
-  manager.setURLModifier(value => {
-    const url = new URL(value, location.href);
-    if (url.protocol !== 'blob:' || url.origin !== location.origin) {
-      throw new PreviewError('不允许读取外部资源。');
-    }
-    return value;
-  });
-  let failed = false;
-  manager.onError = () => { failed = true; };
+  manager.setURLModifier(() => { throw new PreviewError('不允许读取外部资源。'); });
   const loader = new GLTFLoader(manager);
-  loader.register(parser => {
-    // Only the default pose is needed. Keep the rig, omit animation clips and
-    // imported light rigs so switching between studio lights is predictable.
-    parser.json.animations = [];
-    for (const node of parser.json.nodes) {
-      if (node.extensions) delete node.extensions.KHR_lights_punctual;
-    }
-    return { name: 'GLBLook' };
-  });
-  const gltf = await loader.parseAsync(buffer, '');
+  // Resolve the embedded WebP source here so built-in texture extensions cannot
+  // bypass the bounded decoder or request the entire binary buffer.
+  for (const texture of doc.textures ?? []) {
+    texture.source = texture.extensions?.EXT_texture_webp?.source ?? texture.source;
+    delete texture.extensions;
+  }
+  for (const node of doc.nodes) {
+    if (node.extensions) delete node.extensions.KHR_lights_punctual;
+  }
+  loader.register(parser => localAssets(parser, file));
+  const gltf = await loader.parseAsync(doc, '');
   const parts = [];
   let triangles = 0;
   gltf.scene.traverse(mesh => {
@@ -54,15 +96,15 @@ export async function loadModel(buffer) {
       roughness: 0.6, normalMap: m.normalMap ?? null, alphaMap: m.alphaMap ?? null });
     parts.push({ mesh, material: m, color, clay });
   });
-  const model = { root: gltf.scene, scenes: gltf.scenes, parts, special, images,
+  const model = { root: gltf.scene, scenes: gltf.scenes, parts, special, images, stats,
     triangles: Math.round(triangles) };
   const bounds = new THREE.Box3().setFromObject(model.root, true);
   model.center = bounds.getCenter(new THREE.Vector3());
   model.size = bounds.getSize(new THREE.Vector3());
   model.radius = model.size.length() * 0.5;
-  if (failed || !parts.length || !Number.isFinite(model.radius) || model.radius <= 0) {
+  if (!parts.length || !Number.isFinite(model.radius) || model.radius <= 0) {
     release(model);
-    throw new PreviewError(failed ? '模型中的贴图无法解码。' : '场景中没有可见的三角网格。');
+    throw new PreviewError('场景中没有可见的三角网格。');
   }
   return model;
 }

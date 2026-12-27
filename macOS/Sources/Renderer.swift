@@ -138,7 +138,8 @@ private struct Draw {
             hi = simd_max(hi,v.position)
         }
         middle = (lo + hi) * 0.5
-        let refs = [m.colorMap, small ? nil : m.normalMap, m.metalRoughMap, m.emissionMap, m.occlusionMap]
+        let normal = m.normalMap.flatMap { !small && textures.plan.sides[$0.image] != nil ? $0 : nil }
+        let refs = [m.colorMap, normal, m.metalRoughMap, m.emissionMap, m.occlusionMap]
         maps = try refs.enumerated().map { try textures.texture($1, srgb: $0 == 0 || $0 == 3) }
         samplers = try refs.map { try textures.sampler($0) }
         // The UE exporter labels solid hair shells as BLEND alongside actual shadow decals.
@@ -160,6 +161,7 @@ final class Scene {
     let gpu: GPU
     let home: Orbit
     let triangles, images: Int
+    let reducedTextures, skippedTextures: Int
     let size: SIMD3<Float>
     private let center, boundsCenter: SIMD3<Float>
     private let shadowMap: MTLTexture
@@ -176,7 +178,9 @@ final class Scene {
         let axes = pose.basis
         var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
         var minView = lo, maxView = hi
-        let textures = try Textures(device, images: model.images, thumbnail: thumbnail)
+        let textures = try Textures(device, model: model, thumbnail: thumbnail)
+        reducedTextures = textures.plan.reduced
+        skippedTextures = textures.plan.skipped
         var solid: [Draw] = [], alpha: [Draw] = []
         for part in model.parts {
             try Task.checkCancellation()

@@ -1,80 +1,206 @@
 import Foundation
+import Darwin
 import simd
+
+/// Bounded reads on a single open file descriptor. Unlike a memory map, pread
+/// reports short reads if a download is replaced or truncated while previewing.
+private final class GLBSource {
+    private enum Backing {
+        case file(FileHandle, stat)
+        case memory(Data)
+    }
+    private let backing: Backing
+    let count: Int
+
+    init(_ url: URL) throws {
+        guard url.isFileURL else { throw LookError("只支持本地 GLB 文件。") }
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_NONBLOCK | O_CLOEXEC) } ?? -1
+        }
+        guard fd >= 0 else { throw LookError("无法打开模型，请检查文件是否存在且可读。") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else {
+            throw LookError("请选择普通 GLB 文件。")
+        }
+        backing = .file(handle, info)
+        count = Int(info.st_size)
+    }
+
+    init(_ data: Data) {
+        backing = .memory(data)
+        count = data.count
+    }
+
+    func verify() throws {
+        guard case let .file(handle, original) = backing else { return }
+        var current = stat()
+        guard fstat(handle.fileDescriptor, &current) == 0, current.st_size == original.st_size,
+              current.st_mtimespec.tv_sec == original.st_mtimespec.tv_sec,
+              current.st_mtimespec.tv_nsec == original.st_mtimespec.tv_nsec else {
+            throw LookError("文件已在预览期间更改，请重新打开。")
+        }
+    }
+
+    func copy(at offset: Int, into dst: UnsafeMutableRawBufferPointer) throws {
+        guard offset >= 0, offset <= count, dst.count <= count - offset else {
+            throw LookError("读取范围超出 GLB 文件。")
+        }
+        guard let base = dst.baseAddress, !dst.isEmpty else { return }
+        switch backing {
+        case let .file(handle, _):
+            var done = 0
+            while done < dst.count {
+                try Task.checkCancellation()
+                let n = pread(handle.fileDescriptor, base.advanced(by: done), min(dst.count - done, 1 << 20), off_t(offset + done))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw LookError("读取 GLB 时文件发生变化或已损坏。") }
+                done += n
+            }
+        case let .memory(data):
+            data.withUnsafeBytes { raw in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + dst.count)]))
+            }
+        }
+    }
+
+    func read(at offset: Int, count: Int) throws -> Data {
+        try Task.checkCancellation()
+        var result = Data(count: count)
+        try result.withUnsafeMutableBytes { try copy(at: offset, into: $0) }
+        return result
+    }
+
+    // Do not allocate a whole bufferView when a mesh references only a small
+    // subset of it. Deinterleave in bounded runs, retaining just the used lanes.
+    func packed(at offset: Int, elements: Int, size: Int, stride: Int) throws -> Data {
+        if stride == size { return try read(at: offset, count: elements * size) }
+        let perRead = min(elements, (1 << 20) / stride)
+        var scratch = Data(count: perRead * stride)
+        var output = Data(count: elements * size)
+        try output.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+            try scratch.withUnsafeMutableBytes { (src: UnsafeMutableRawBufferPointer) in
+                var start = 0
+                while start < elements {
+                    let n = min(perRead, elements - start)
+                    let part = UnsafeMutableRawBufferPointer(rebasing: src[..<((n - 1) * stride + size)])
+                    try copy(at: offset + start * stride, into: part)
+                    for i in 0..<n {
+                        dst.baseAddress!.advanced(by: (start + i) * size)
+                            .copyMemory(from: src.baseAddress!.advanced(by: i * stride), byteCount: size)
+                    }
+                    start += n
+                }
+            }
+        }
+        return output
+    }
+}
+
+/// Each embedded image retains the original descriptor, not a copy of its bytes.
+final class EmbeddedImage {
+    private let source: GLBSource
+    private let range: Range<Int>
+    var count: Int { range.count }
+    fileprivate init(source: GLBSource, range: Range<Int>) {
+        self.source = source
+        self.range = range
+    }
+    func verify() throws { try source.verify() }
+    func read(at offset: Int64, to destination: UnsafeMutableRawPointer, count: Int) -> Int {
+        guard offset >= 0, offset < range.count, count > 0 else { return 0 }
+        let n = min(count, range.count - Int(offset))
+        do {
+            try source.copy(at: range.lowerBound + Int(offset), into: .init(start: destination, count: n))
+            return n
+        } catch { return 0 }
+    }
+}
 
 /// GLB 2.0, embedded resources only. The preview is a snapshot of the default scene.
 enum GLB {
-    private static let maxBytes = 256 * 1024 * 1024
+    static func load(_ url: URL) throws -> Model { try decode(GLBSource(url)) }
+    static func decode(_ data: Data) throws -> Model { try decode(GLBSource(data)) }
 
-    static func load(_ url: URL) throws -> Model {
-        guard url.isFileURL else { throw LookError("只支持本地 GLB 文件。") }
-        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard info.isRegularFile == true, (info.fileSize ?? 0) <= maxBytes else {
-            throw LookError("请选择不超过 256 MB 的 GLB 文件。")
+    private static func decode(_ source: GLBSource) throws -> Model {
+        guard source.count <= Int(UInt32.max) else { throw LookError("GLB 2.0 的文件长度必须小于 4 GiB。") }
+        guard source.count >= 20 else { throw LookError("GLB 文件头不完整。") }
+        func word(_ data: Data, _ at: Int) -> Int {
+            data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: at, as: UInt32.self))) }
         }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        // A bounded read also protects against the file growing after the size check.
-        return try decode(handle.read(upToCount: maxBytes + 1) ?? Data())
+        let header = try source.read(at: 0, count: 12)
+        guard word(header, 0) == 0x46546C67, word(header, 4) == 2 else {
+            throw LookError("无法识别文件，请选择 GLB 2.0 格式。")
+        }
+        guard word(header, 8) == source.count else { throw LookError("GLB 文件长度不匹配，可能尚未下载完整。") }
+        var json: Range<Int>?
+        var bin: Range<Int>?
+        var cursor = 12
+        var chunks = 0
+        while cursor < source.count {
+            chunks += 1
+            guard chunks <= 4096 else { throw LookError("GLB 数据块数量过多。") }
+            guard source.count - cursor >= 8 else { throw LookError("GLB 数据块头不完整。") }
+            let chunk = try source.read(at: cursor, count: 8)
+            let size = word(chunk, 0), type = word(chunk, 4)
+            cursor += 8
+            guard size % 4 == 0, size <= source.count - cursor else { throw LookError("GLB 数据块长度无效。") }
+            let range = cursor..<(cursor + size)
+            switch type {
+            case 0x4E4F534A:
+                guard cursor == 20 else { throw LookError("GLB 场景描述必须在文件头之后。") }
+                guard size <= 64 * 1024 * 1024 else { throw LookError("GLB 场景描述超过 64 MiB，请精简场景元数据。") }
+                json = range
+            case 0x004E4942:
+                guard bin == nil else { throw LookError("GLB 含重复二进制数据块。") }
+                bin = range
+            default: break
+            }
+            cursor += size
+        }
+        guard let json else { throw LookError("GLB 缺少场景描述。") }
+        let doc = try document(source.read(at: json.lowerBound, count: json.count))
+        guard doc.asset.version == "2.0" else { throw LookError("只支持 glTF 2.0。") }
+        for ext in doc.extensionsRequired ?? [] {
+            switch ext {
+            case "KHR_materials_unlit", "KHR_mesh_quantization", "KHR_materials_emissive_strength", "EXT_texture_webp": break
+            default: throw LookError("此模型要求尚未支持的扩展 \(ext.prefix(80))。请导出未压缩的标准 GLB。")
+            }
+        }
+        guard let bin, doc.buffers.count == 1, let buffer = doc.buffers.first, buffer.uri == nil else {
+            throw LookError("请将模型和贴图全部嵌入 GLB，无法读取外部资源。")
+        }
+        guard buffer.byteLength > 0, buffer.byteLength <= bin.count, bin.count - buffer.byteLength <= 3 else {
+            throw LookError("GLB 的二进制数据长度无效。")
+        }
+        try source.verify()
+        let model = try Reader(doc: doc, source: source, bin: bin.lowerBound..<(bin.lowerBound + buffer.byteLength)).model()
+        try source.verify()
+        return model
     }
 
-    static func decode(_ data: Data) throws -> Model {
-        guard data.count <= maxBytes else { throw LookError("GLB 文件超过 256 MB。") }
-        return try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            func u32(_ offset: Int) -> Int {
-                Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
-            }
-            guard raw.count >= 20, u32(0) == 0x46546C67, u32(4) == 2 else {
-                throw LookError("无法识别文件，请选择 GLB 2.0 格式。")
-            }
-            guard u32(8) == raw.count else { throw LookError("GLB 文件长度不匹配，可能尚未下载完整。") }
-            var json: Range<Int>?
-            var bin: Range<Int>?
-            var cursor = 12
-            while cursor < raw.count {
-                guard raw.count - cursor >= 8 else { throw LookError("GLB 数据块头不完整。") }
-                let size = u32(cursor), type = u32(cursor + 4)
-                cursor += 8
-                guard size % 4 == 0, size <= raw.count - cursor else { throw LookError("GLB 数据块长度无效。") }
-                let range = cursor..<(cursor + size)
-                switch type {
-                case 0x4E4F534A:
-                    guard cursor == 20, size <= 8 * 1024 * 1024 else { throw LookError("GLB 描述数据不在开头或超过 8 MB。") }
-                    json = range
-                case 0x004E4942:
-                    guard bin == nil else { throw LookError("GLB 含重复二进制数据块。") }
-                    bin = range
-                default: break
-                }
-                cursor += size
-            }
-            guard let json else { throw LookError("GLB 缺少场景描述。") }
-            // Bound the number of decoded structs, not just the encoded byte size.
-            // A tiny JSON object can expand to a large material with many optional fields.
-            var objects = 0
-            for byte in raw[json] where byte == 0x7B {
-                objects += 1
-                if objects > 100_000 { throw LookError("GLB 描述数据过于复杂。") }
-            }
-            let doc: Document
-            do { doc = try JSONDecoder().decode(Document.self, from: Data(raw[json])) }
-            catch { throw LookError("GLB 场景描述无效，无法解析。") }
-            guard doc.asset.version == "2.0" else { throw LookError("只支持 glTF 2.0。") }
-            for ext in doc.extensionsRequired ?? [] {
-                switch ext {
-                case "KHR_materials_unlit", "KHR_mesh_quantization", "KHR_materials_emissive_strength", "EXT_texture_webp": break
-                default: throw LookError("此模型要求尚未支持的扩展 \(ext.prefix(80))。请导出未压缩的标准 GLB。")
+    // Bound decoded collection growth as well as encoded size. Braces in names or
+    // other string metadata must not count as structure.
+    private static func document(_ data: Data) throws -> Document {
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            var objects = 0, separators = 0
+            var quoted = false, escaped = false
+            for i in raw.indices {
+                if i & 0xFFFF == 0 { try Task.checkCancellation() }
+                let b = raw[i]
+                if escaped { escaped = false; continue }
+                if quoted && b == 0x5C { escaped = true; continue }
+                if b == 0x22 { quoted.toggle(); continue }
+                if quoted { continue }
+                if b == 0x7B { objects += 1 }
+                if b == 0x2C { separators += 1 }
+                guard objects <= 100_000, separators <= 2_000_000 else {
+                    throw LookError("GLB 描述数据过于复杂。")
                 }
             }
-            guard let bin, doc.buffers.count == 1, let buffer = doc.buffers.first, buffer.uri == nil else {
-                throw LookError("请将模型和贴图全部嵌入 GLB，无法读取外部资源。")
-            }
-            guard buffer.byteLength > 0, buffer.byteLength <= bin.count, bin.count - buffer.byteLength <= 3 else {
-                throw LookError("GLB 的二进制数据长度无效。")
-            }
-            // Reader and all its accessors are used only within this withUnsafeBytes scope.
-            let bytes = UnsafeRawBufferPointer(rebasing: raw[bin.lowerBound..<(bin.lowerBound + buffer.byteLength)])
-            return try Reader(doc: doc, bytes: bytes).model()
         }
+        do { return try JSONDecoder().decode(Document.self, from: data) }
+        catch { throw LookError("GLB 场景描述无效，无法解析。") }
     }
 }
 
@@ -170,10 +296,10 @@ private func unit(_ v: SIMD3<Float>) -> SIMD3<Float> {
 
 /// Range, stride, shape and scalar type are validated once, before any vertex is read.
 private struct Stream {
-    let bytes: UnsafeRawBufferPointer
+    let data: Data
     let count: Int, lanes: Int, stride: Int, scalar: Int, width: Int, normalized: Bool
 
-    init(_ reader: Reader, _ index: Int, lanes allowed: [Int], count expected: Int? = nil) throws {
+    init(_ reader: Reader, _ index: Int, lanes allowed: [Int], count expected: Int? = nil, prefix: Int? = nil) throws {
         let a = try reader.doc.accessors.checked(index)
         guard let view = a.bufferView, a.sparse == nil else { throw LookError("暂不支持稀疏或无数据的访问器。") }
         switch a.type {
@@ -184,8 +310,10 @@ private struct Stream {
         case "MAT4": lanes = 16
         default: throw LookError("不支持此顶点属性格式。")
         }
-        count = a.count
-        guard allowed.contains(lanes), count > 0, count <= 6_000_000, expected == nil || expected == count else {
+        count = prefix ?? a.count
+        let maximum = lanes == 1 ? 6_000_000 : (lanes == 16 ? 100_000 : 1_500_000)
+        guard allowed.contains(lanes), a.count > 0, a.count <= 6_000_000, count > 0, count <= maximum,
+              count <= a.count, expected == nil || expected == count else {
             throw LookError("顶点属性维数或数量无效。")
         }
         scalar = a.componentType
@@ -198,37 +326,42 @@ private struct Stream {
         normalized = a.normalized ?? false
         let raw = try reader.view(view)
         let size = width * lanes
-        stride = reader.doc.bufferViews[view].byteStride ?? size
+        let step = reader.doc.bufferViews[view].byteStride ?? size
+        stride = size
         let start = a.byteOffset ?? 0
-        guard stride >= size, stride <= 252, start >= 0, start <= raw.count,
-              (count - 1) * stride + size <= raw.count - start else {
+        guard step >= size, step <= 252, start >= 0, start <= raw.count,
+              (a.count - 1) * step + size <= raw.count - start else {
             throw LookError("顶点数据超出缓冲区范围。")
         }
-        bytes = UnsafeRawBufferPointer(rebasing: raw[start...])
+        data = try reader.source.packed(at: raw.lowerBound + start, elements: count, size: size, stride: step)
     }
 
     func unsigned(_ i: Int, _ lane: Int = 0) -> Int {
         let offset = i * stride + lane * width
-        switch width {
-        case 1: return Int(bytes[offset])
-        case 2: return Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
-        default: return Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            switch width {
+            case 1: return Int(bytes[offset])
+            case 2: return Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+            default: return Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
         }
     }
 
     func value(_ i: Int, _ lane: Int) -> Float {
         let offset = i * stride + lane * width
-        switch scalar {
-        case 5126: return bytes.loadUnaligned(fromByteOffset: offset, as: Float.self)
-        case 5120:
-            let n = Float(Int8(bitPattern: bytes[offset]))
-            return normalized ? max(-1, n / 127) : n
-        case 5121: return Float(bytes[offset]) / (normalized ? 255 : 1)
-        case 5122:
-            let n = Float(bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self))
-            return normalized ? max(-1, n / 32767) : n
-        case 5123: return Float(unsigned(i, lane)) / (normalized ? 65535 : 1)
-        default: return Float(unsigned(i, lane))
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            switch scalar {
+            case 5126: return bytes.loadUnaligned(fromByteOffset: offset, as: Float.self)
+            case 5120:
+                let n = Float(Int8(bitPattern: bytes[offset]))
+                return normalized ? max(-1, n / 127) : n
+            case 5121: return Float(bytes[offset]) / (normalized ? 255 : 1)
+            case 5122:
+                let n = Float(bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self))
+                return normalized ? max(-1, n / 32767) : n
+            case 5123: return Float(bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self)) / (normalized ? 65535 : 1)
+            default: return Float(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
         }
     }
 
@@ -241,20 +374,21 @@ private struct Stream {
 
 private struct Reader {
     let doc: Document
-    let bytes: UnsafeRawBufferPointer
+    let source: GLBSource
+    let bin: Range<Int>
 
-    func view(_ index: Int) throws -> UnsafeRawBufferPointer {
+    func view(_ index: Int) throws -> Range<Int> {
         let v = try doc.bufferViews.checked(index)
         let start = v.byteOffset ?? 0
-        guard v.buffer == 0, start >= 0, start <= bytes.count, v.byteLength > 0,
-              v.byteLength <= bytes.count - start else { throw LookError("缓冲区范围无效。") }
-        return UnsafeRawBufferPointer(rebasing: bytes[start..<(start + v.byteLength)])
+        guard v.buffer == 0, start >= 0, start <= bin.count, v.byteLength > 0,
+              v.byteLength <= bin.count - start else { throw LookError("缓冲区范围无效。") }
+        let offset = bin.lowerBound + start
+        return offset..<(offset + v.byteLength)
     }
 
-    func images() throws -> [Data] {
+    func images() throws -> [EmbeddedImage] {
         let images = doc.images ?? []
         guard images.count <= 256 else { throw LookError("贴图数量超过预览上限。") }
-        var remaining = 128 * 1024 * 1024
         return try images.map { image in
             guard let index = image.bufferView, image.uri == nil else {
                 throw LookError("请将所有贴图嵌入 GLB，无法读取外部图片。")
@@ -262,10 +396,7 @@ private struct Reader {
             guard ["image/png", "image/jpeg", "image/webp"].contains(image.mimeType ?? "") else {
                 throw LookError("暂不支持此贴图格式，请使用 PNG 或 JPEG。")
             }
-            let bytes = try view(index)
-            remaining -= bytes.count
-            guard remaining >= 0 else { throw LookError("内嵌贴图总大小超过 128 MB。") }
-            return Data(bytes)
+            return EmbeddedImage(source: source, range: try view(index))
         }
     }
 
@@ -346,6 +477,7 @@ private struct Reader {
         var palettes = [Int: [simd_float4x4]]()
         let skipColor = result.isSnowbreak // This exporter stores shader control data in COLOR_0.
         for index in visible {
+            try Task.checkCancellation()
             let node = doc.nodes[index]
             guard let meshIndex = node.mesh, let transform = world[index] else { continue }
             let mesh = try doc.meshes.checked(meshIndex)
@@ -355,7 +487,7 @@ private struct Reader {
                     let skin = try (doc.skins ?? []).checked(skinIndex)
                     budget.joints -= skin.joints.count
                     guard budget.joints >= 0, !skin.joints.isEmpty else { throw LookError("骨骼数量无效。") }
-                    let bind = try skin.inverseBindMatrices.map { try Stream(self, $0, lanes: [16]) }
+                    let bind = try skin.inverseBindMatrices.map { try Stream(self, $0, lanes: [16], prefix: skin.joints.count) }
                     if let bind, bind.scalar != 5126 || bind.count < skin.joints.count {
                         throw LookError("逆绑定矩阵格式错误。")
                     }
@@ -408,6 +540,7 @@ private struct Reader {
             return UInt32(value)
         }
         for face in 0..<(total / 3) {
+            if face & 0x3FFF == 0 { try Task.checkCancellation() }
             let start = mode == 4 ? face * 3 : face
             let flip = mirrored != (mode == 5 && face % 2 == 1)
             indices.append(try read(mode == 6 ? 0 : start))
@@ -463,6 +596,7 @@ private struct Reader {
         var vertices = [Vertex]()
         vertices.reserveCapacity(count)
         for i in 0..<count {
+            if i & 0xFFF == 0 { try Task.checkCancellation() }
             var point = positions.v3(i)
             var normal = normals?.v3(i) ?? .zero
             var tangent = tangents?.v4(i) ?? .zero
@@ -515,6 +649,7 @@ private struct Reader {
         }
         if normals == nil {
             for i in stride(from: 0, to: indices.count, by: 3) {
+                if i & 0x3FFF == 0 { try Task.checkCancellation() }
                 let a = Int(indices[i]), b = Int(indices[i + 1]), c = Int(indices[i + 2])
                 let edge1 = vertices[b].position - vertices[a].position
                 let edge2 = vertices[c].position - vertices[a].position
@@ -526,17 +661,18 @@ private struct Reader {
             for i in vertices.indices { vertices[i].normal = unit(vertices[i].normal) }
         }
         if tangents == nil, let map = material.normalMap {
-            generateTangents(&vertices, indices: indices, uvSet: map.uvSet)
+            try generateTangents(&vertices, indices: indices, uvSet: map.uvSet)
         }
         return Part(vertices: vertices, indices: indices, material: material)
     }
 
     // Approximate a tangent frame for assets that supply a normal map but no TANGENT.
     // Degenerate UV triangles contribute nothing and fall back to geometric normals.
-    private func generateTangents(_ vertices: inout [Vertex], indices: [UInt32], uvSet: Int) {
+    private func generateTangents(_ vertices: inout [Vertex], indices: [UInt32], uvSet: Int) throws {
         var bitangents = [SIMD3<Float>](repeating: .zero, count: vertices.count)
         func coord(_ v: Vertex) -> SIMD2<Float> { uvSet == 1 ? v.uv1 : v.uv }
         for i in stride(from: 0, to: indices.count, by: 3) {
+            if i & 0x3FFF == 0 { try Task.checkCancellation() }
             let a = vertices[Int(indices[i])], b = vertices[Int(indices[i+1])], c = vertices[Int(indices[i+2])]
             let ab = b.position - a.position, ac = c.position - a.position
             let du = coord(b) - coord(a), dv = coord(c) - coord(a)

@@ -1,5 +1,6 @@
 import { Stage, loadModel, release } from './scene.js';
-import { PreviewError, receiver } from './source.js';
+import { PreviewError } from './source.js';
+import { connect } from './bridge.js';
 
 const get = id => document.getElementById(id);
 const canvas = get('canvas');
@@ -110,9 +111,14 @@ async function previewGLB(buffer) {
     const model = await loadModel(buffer);
     if (id !== serial) { release(model); return false; }
     stage.setModel(model);
-    get('info').textContent = model.triangles.toLocaleString() + ' 个三角形\n' + model.images +
-      ' 张贴图\n\n拖动旋转  ·  滚动缩放\nShift 拖动平移  ·  双击复位';
-    get('details').setAttribute('aria-pressed', false);
+    const {reduced, skipped} = model.stats;
+    const detail = [reduced && `已缩小 ${reduced} 张贴图`, skipped && `已跳过 ${skipped} 张超大贴图`]
+      .filter(Boolean).join('，');
+    get('info').textContent = [model.triangles.toLocaleString() + ' 个三角形', model.images + ' 张贴图',
+      detail, '\n拖动旋转  ·  滚动缩放', 'Shift 拖动平移  ·  双击复位'].filter(Boolean).join('\n');
+    get('details').title = detail || '模型信息与操作提示';
+    get('info').hidden = !skipped;
+    get('details').setAttribute('aria-pressed', !get('info').hidden);
     get('status').hidden = true;
     canvas.hidden = get('toolbar').hidden = false;
     pose.lighting = get('lighting').value = 'soft';
@@ -129,8 +135,4 @@ async function previewGLB(buffer) {
   }
 }
 window.previewGLB = previewGLB;
-if (bridge) {
-  const receive = receiver(previewGLB, fail);
-  bridge.addEventListener('message', event => receive(event.data));
-  bridge.postMessage('ready');
-}
+if (bridge) connect(bridge, previewGLB, fail);

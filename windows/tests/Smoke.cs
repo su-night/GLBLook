@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -31,18 +34,46 @@ public static class GlbSmoke {
         }
     }
 
+    private const int MiB = 1024 * 1024;
+
+    [DllImport("kernel32.dll")]
+    private static extern bool DeviceIoControl(SafeFileHandle file, uint code, IntPtr input, uint inputLength,
+        IntPtr output, uint outputLength, out uint returned, IntPtr overlapped);
+
     private static void Triangle(string file) {
-        const string json = @"{""asset"":{""version"":""2.0""},""buffers"":[{""byteLength"":36}],""bufferViews"":[{""buffer"":0,""byteLength"":36}],""accessors"":[{""bufferView"":0,""componentType"":5126,""type"":""VEC3"",""count"":3,""min"":[-1,-1,0],""max"":[1,1,0]}],""materials"":[{""doubleSided"":true}],""meshes"":[{""primitives"":[{""attributes"":{""POSITION"":0},""material"":0}]}],""nodes"":[{""mesh"":0}],""scenes"":[{""nodes"":[0]}],""scene"":0}";
-        var text = Encoding.ASCII.GetBytes(json.PadRight((json.Length + 3) & ~3));
-        using (var writer = new BinaryWriter(File.Create(file))) {
+        // Real metadata crosses the old 8 MiB limit. A large unused BIN interval
+        // separates the header from the 36 bytes actually needed for the mesh.
+        const int binOffset = 256 * MiB;
+        const int binLength = binOffset + 36;
+        const int extraLength = 9 * MiB;
+        const string prefix = "{\"asset\":{\"version\":\"2.0\",\"extras\":{\"comment\":\"";
+        string suffix = "\"}},\"buffers\":[{\"byteLength\":" + binLength.ToString(CultureInfo.InvariantCulture) +
+            "}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"byteOffset\":" +
+            binOffset.ToString(CultureInfo.InvariantCulture) +
+            "}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":3," +
+            "\"min\":[-1,-1,0],\"max\":[1,1,0]}],\"materials\":[{\"doubleSided\":true}]," +
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":0}]}]," +
+            "\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}";
+        int jsonLength = prefix.Length + extraLength + suffix.Length;
+        int alignedLength = (jsonLength + 3) & ~3;
+
+        using (var stream = File.Create(file))
+        using (var writer = new BinaryWriter(stream)) {
+            const uint setSparse = 0x000900C4; // FSCTL_SET_SPARSE on the test file only.
+            if (!DeviceIoControl(stream.SafeFileHandle, setSparse, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
+                Console.WriteLine("Sparse files unavailable, using a regular file.");
             writer.Write(0x46546C67);
             writer.Write(2);
-            writer.Write(28 + text.Length + 36);
-            writer.Write(text.Length);
+            writer.Write(28 + alignedLength + binLength);
+            writer.Write(alignedLength);
             writer.Write(0x4E4F534A);
-            writer.Write(text);
-            writer.Write(36);
+            writer.Write(Encoding.ASCII.GetBytes(prefix));
+            var block = Encoding.ASCII.GetBytes(new string('x', 65536));
+            for (int i = 0; i < extraLength; i += block.Length) writer.Write(block);
+            writer.Write(Encoding.ASCII.GetBytes(suffix.PadRight(suffix.Length + alignedLength - jsonLength)));
+            writer.Write(binLength);
             writer.Write(0x004E4942);
+            stream.Seek(binOffset, SeekOrigin.Current);
             foreach (var n in new float[]{-1,-1,0,1,-1,0,0,1,0}) writer.Write(n);
         }
     }
@@ -58,6 +89,9 @@ public static class GlbSmoke {
         var frame = new DispatcherFrame();
         string result = "timeout waiting for WebView2 initialization";
         bool ready = false;
+        long fileSize = new FileInfo(file).Length;
+        long requested = 0;
+        bool readTail = false;
         var timer = new DispatcherTimer { Interval=TimeSpan.FromSeconds(25) };
         timer.Tick += delegate { frame.Continue = false; };
         context.PropertyChanged += (s,e) => {
@@ -78,6 +112,19 @@ public static class GlbSmoke {
                 control.CoreWebView2.ProcessFailed += (source,args) => Console.WriteLine("Process " + args.ProcessFailedKind);
                 control.CoreWebView2.WebMessageReceived += (browser,message) => {
                     string text = message.TryGetWebMessageAsString();
+                    if (text.StartsWith("read:", StringComparison.Ordinal)) {
+                        var fields = text.Split(':');
+                        if (fields.Length != 3 || !long.TryParse(fields[1], out long offset) ||
+                            !int.TryParse(fields[2], out int length) || length <= 0 || length > 4 * MiB ||
+                            offset < 0 || offset > fileSize - length) {
+                            result = "Invalid read request";
+                            frame.Continue = false;
+                            return;
+                        }
+                        requested += length;
+                        readTail |= offset + length == fileSize;
+                        return;
+                    }
                     Console.WriteLine("Viewer: " + text);
                     if (text == "ready") { ready=true; result="waiting for GLB"; return; }
                     result = ready && text == "loaded" ? "OK" : "viewer: "+text;
@@ -90,6 +137,9 @@ public static class GlbSmoke {
             timer.Start();
             window.Dispatcher.BeginInvoke(new Action(() => viewer.View(file,context)));
             Dispatcher.PushFrame(frame);
+            Console.WriteLine("Requested {0} of {1} bytes", requested, fileSize);
+            if (result == "OK" && (!readTail || requested < 9 * MiB || requested >= 32 * MiB))
+                return "Expected metadata and distant geometry without streaming the entire model.";
             return result;
         } finally {
             timer.Stop();

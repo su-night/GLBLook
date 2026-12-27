@@ -4,7 +4,13 @@
 
 在文件管理器里选中一个 `.glb` 文件，按空格键查看。拖动模型调整角度，滚动缩放，切换材质、原色、素模与线框，或使用柔光、暖光和轮廓光观察表面细节。
 
-## 下载
+## 大文件预览
+
+当前源码（macOS 1.2.0、Windows 1.1.0）按需读取 GLB 2.0 的场景、几何和内嵌贴图。文件须小于 4 GiB，场景描述 JSON 最多 64 MiB。两端会在贴图总像素过多时降低预览分辨率，原文件保持不变。几何复杂度仍有单独限制，详见各平台说明。
+
+## 旧版下载
+
+下列预发布包仍使用原先的文件和场景描述限制。大文件预览请使用当前源码构建。
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
@@ -35,7 +41,7 @@ Windows 测试版基于 [QuickLook for Windows](https://github.com/QL-Win/QuickL
 
 ## 构建
 
-[GitHub Actions](https://github.com/su-night/GLBLook/actions/workflows/build.yml) 分别构建两个平台。可在运行记录的 Artifacts 中找到应用压缩包和 Windows 插件。macOS 版包含访达缩略图扩展，Windows 版仅提供 QuickLook 窗口内的预览。
+[GitHub Actions](https://github.com/su-night/GLBLook/actions/workflows/build.yml) 在推送时构建和测试两个平台，只有手动触发工作流才上传安装包。macOS 版包含访达缩略图扩展，Windows 版仅提供 QuickLook 窗口内的预览。
 
 ## 模型与隐私
 

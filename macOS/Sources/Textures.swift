@@ -2,6 +2,48 @@ import Metal
 import ImageIO
 import Accelerate
 
+/// Let Image I/O fetch just the embedded range. No model directory, external
+/// resource or full-file copy is exposed to the image decoder.
+private extension EmbeddedImage {
+    func imageSource() throws -> CGImageSource {
+        try Task.checkCancellation()
+        try verify()
+        var callbacks = CGDataProviderDirectCallbacks(
+            version: 0, getBytePointer: nil, releaseBytePointer: nil,
+            getBytesAtPosition: { info, destination, offset, count in
+                guard let info else { return 0 }
+                return Unmanaged<EmbeddedImage>.fromOpaque(info).takeUnretainedValue()
+                    .read(at: offset, to: destination, count: count)
+            },
+            releaseInfo: { info in
+                if let info { Unmanaged<EmbeddedImage>.fromOpaque(info).release() }
+            })
+        let retained = Unmanaged.passRetained(self)
+        guard let provider = CGDataProvider(directInfo: retained.toOpaque(), size: Int64(count), callbacks: &callbacks) else {
+            retained.release()
+            throw LookError("无法读取内嵌贴图。")
+        }
+        guard let source = CGImageSourceCreateWithDataProvider(provider, nil),
+              let type = CGImageSourceGetType(source) as String?,
+              ["public.png","public.jpeg","org.webmproject.webp"].contains(type)
+        else { throw LookError("无法读取贴图，请使用内嵌 PNG、JPEG 或 WebP。") }
+        return source
+    }
+
+    func metadata(variants: Int) throws -> TexturePlan.Input {
+        // A single enormous texture is optional. Draw the rest of the scene
+        // instead of aborting or handing an unbounded stream to Image I/O.
+        if count > 256 * 1024 * 1024 { return .init(width: 0, height: 0, variants: variants) }
+        let source = try imageSource()
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let w = props[kCGImagePropertyPixelWidth as String] as? Int,
+              let h = props[kCGImagePropertyPixelHeight as String] as? Int, w > 0, h > 0 else {
+            throw LookError("内嵌贴图的尺寸无效。")
+        }
+        return .init(width: w, height: h, variants: variants)
+    }
+}
+
 /// Only decodes embedded image bytes. Never dereferences glTF paths or network URIs.
 final class Textures {
     private struct Key: Hashable {
@@ -12,14 +54,31 @@ final class Textures {
     private var samplers: [Int: MTLSamplerState] = [:]
     private var pixels = 0
     private let device: MTLDevice
-    private let images: [Data]
+    private let images: [EmbeddedImage]
     private let thumbnail: Bool
+    let plan: TexturePlan
     private let white: MTLTexture
 
-    init(_ gpu: GPU, images: [Data], thumbnail: Bool) throws {
+    init(_ gpu: GPU, model: Model, thumbnail: Bool) throws {
         self.device = gpu.device
-        self.images = images
+        self.images = model.images
         self.thumbnail = thumbnail
+        var keys = Set<Key>()
+        for part in model.parts {
+            let m = part.material
+            for ref in [m.colorMap, m.emissionMap].compactMap({ $0 }) {
+                keys.insert(Key(image: ref.image, srgb: true))
+            }
+            for ref in [thumbnail ? nil : m.normalMap, m.metalRoughMap, m.occlusionMap].compactMap({ $0 }) {
+                keys.insert(Key(image: ref.image, srgb: false))
+            }
+        }
+        var inputs = [Int: TexturePlan.Input]()
+        for (i, variants) in Dictionary(grouping: keys, by: \.image) {
+            guard model.images.indices.contains(i) else { throw LookError("模型缺少贴图。") }
+            inputs[i] = try autoreleasepool { try model.images[i].metadata(variants: variants.count) }
+        }
+        plan = TexturePlan(inputs, thumbnail: thumbnail)
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
         guard let t = device.makeTexture(descriptor: desc) else { throw LookError("无法创建纹理。") }
         var pixel = UInt32.max
@@ -56,27 +115,16 @@ final class Textures {
         guard let map else { return white }
         let key = Key(image: map.image, srgb: srgb)
         if let cached = cache[key] { return cached }
-        guard images.indices.contains(map.image) else { throw LookError("模型缺少贴图。") }
-        let result = try autoreleasepool { try decode(images[map.image], srgb: srgb) }
+        guard let maxSide = plan.sides[map.image] else { return white }
+        let image = images[map.image]
+        let result = try autoreleasepool { try decode(image, maxSide: maxSide, srgb: srgb) }
+        try image.verify()
         cache[key] = result
         return result
     }
 
-    private func decode(_ bytes: Data, srgb: Bool) throws -> MTLTexture {
-        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
-              let type = CGImageSourceGetType(source) as String?,
-              ["public.png","public.jpeg","org.webmproject.webp"].contains(type),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
-              let w = props[kCGImagePropertyPixelWidth as String] as? Int,
-              let h = props[kCGImagePropertyPixelHeight as String] as? Int,
-              (1...16384).contains(w), (1...16384).contains(h), w * h <= 67_108_864
-        else { throw LookError("无法读取贴图，请使用正常尺寸的内嵌 PNG、JPEG 或 WebP。") }
-        let maxSide = thumbnail ? 512 : 4096
-        let limit = thumbnail ? 8_388_608 : 50_331_648
-        let factor = min(1, Double(maxSide) / Double(max(w,h)))
-        guard pixels + Int(ceil(factor * Double(w)) * ceil(factor * Double(h))) <= limit else {
-            throw LookError("模型的贴图总尺寸超过预览上限。")
-        }
+    private func decode(_ data: EmbeddedImage, maxSide: Int, srgb: Bool) throws -> MTLTexture {
+        let source = try data.imageSource()
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                        kCGImageSourceThumbnailMaxPixelSize: maxSide,
                        kCGImageSourceShouldCacheImmediately: true] as CFDictionary
@@ -84,12 +132,13 @@ final class Textures {
             throw LookError("无法解码内嵌贴图。")
         }
         let width = image.width, height = image.height
-        pixels += width * height
-        guard pixels <= limit, width <= maxSide, height <= maxSide,
+        try Task.checkCancellation()
+        guard width <= maxSide, height <= maxSide, width * height <= plan.limit - pixels,
               let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                   bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
               let rgba = ctx.data else { throw LookError("贴图过大，无法预览。") }
+        pixels += width * height
         ctx.setBlendMode(.copy)
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         // glTF uses straight alpha in base color textures.

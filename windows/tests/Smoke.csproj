@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net462</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <LangVersion>latest</LangVersion>
+    <Prefer32Bit>false</Prefer32Bit>
+    <DebugType>none</DebugType>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="WindowsBase" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="System.Xaml" />
+    <Reference Include="QuickLook.Plugin.GLBLook">
+      <HintPath>../bin/$(Configuration)/net462/QuickLook.Plugin.GLBLook.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net462" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="QuickLook.Common" Version="4.6.0" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4078.44" IncludeAssets="compile" />
+  </ItemGroup>
+  <Target Name="ExtractPackage" AfterTargets="Build">
+    <Unzip SourceFiles="../dist/QuickLook.Plugin.GLBLook.qlplugin" DestinationFolder="$(TargetDir)" OverwriteReadOnlyFiles="true" />
+  </Target>
+</Project>

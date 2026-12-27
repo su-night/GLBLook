@@ -1,0 +1,30 @@
+<Project>
+  <!-- The installer expects one ZIP with metadata at its root. Do not redistribute QuickLook.Common. -->
+  <Target Name="PackagePlugin" AfterTargets="Build" Condition="'$(PackageQuickLook)' == 'true'">
+    <PropertyGroup>
+      <Stage>$(IntermediateOutputPath)glblook-package/</Stage>
+      <PluginPath>$(MSBuildProjectDirectory)/dist/$(AssemblyName).qlplugin</PluginPath>
+    </PropertyGroup>
+    <Error Condition="!Exists('viewer/dist/index.html')" Text="Build the offline viewer first with npm ci and npm run build in viewer/." />
+    <XmlPeek XmlInputPath="QuickLook.Plugin.Metadata.config" Query="/Metadata/Version/text()">
+      <Output TaskParameter="Result" PropertyName="PluginVersion" />
+    </XmlPeek>
+    <Error Condition="'$(PluginVersion)' != '$(Version)'" Text="Update the package and assembly versions together." />
+    <ItemGroup>
+      <Payload Include="$(TargetPath);QuickLook.Plugin.Metadata.config" />
+      <Payload Include="$(PkgMicrosoft_Web_WebView2)/lib/net462/Microsoft.Web.WebView2.Core.dll" />
+      <Payload Include="$(PkgMicrosoft_Web_WebView2)/lib/net462/Microsoft.Web.WebView2.Wpf.dll" />
+      <Native Include="$(PkgMicrosoft_Web_WebView2)/runtimes/**/WebView2Loader.dll" />
+    </ItemGroup>
+    <Error Condition="'@(Native->Count())' != '3'" Text="Expected x86, x64 and arm64 WebView2 loaders." />
+    <RemoveDir Directories="$(Stage)" />
+    <MakeDir Directories="$(Stage);dist" />
+    <Copy SourceFiles="@(Payload)" DestinationFolder="$(Stage)" />
+    <Copy SourceFiles="@(Native)" DestinationFiles="@(Native->'$(Stage)runtimes/%(RecursiveDir)%(Filename)%(Extension)')" />
+    <Copy SourceFiles="viewer/dist/index.html" DestinationFolder="$(Stage)viewer" />
+    <Copy SourceFiles="$(PkgMicrosoft_Web_WebView2)/LICENSE.txt;$(PkgMicrosoft_Web_WebView2)/NOTICE.txt" DestinationFolder="$(Stage)licenses/WebView2" />
+    <Copy SourceFiles="viewer/node_modules/three/LICENSE" DestinationFiles="$(Stage)licenses/three/LICENSE.txt" />
+    <ZipDirectory SourceDirectory="$(Stage)" DestinationFile="$(PluginPath)" Overwrite="true" />
+    <Message Importance="high" Text="QuickLook plugin: $(PluginPath)" />
+  </Target>
+</Project>

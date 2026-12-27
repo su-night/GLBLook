@@ -20,7 +20,13 @@ cd macOS
 
 ## Windows
 
-以 [QuickLook for Windows](https://github.com/QL-Win/QuickLook) 为宿主，使用独立的 `.qlplugin` 安装包。macOS 扩展不能直接安装到 Windows。
+[Windows 源码与安装说明](windows/README.md) · C#、WPF、WebView2、Three.js
+
+Windows 测试版基于 [QuickLook for Windows](https://github.com/QL-Win/QuickLook) 4.6.0。运行 QuickLook 后，选中 `QuickLook.Plugin.GLBLook.qlplugin`，按空格键，点击 **Install**，然后重启 QuickLook。需要 WebView2 和 WebGL 2。
+
+## 构建
+
+[GitHub Actions](https://github.com/su-night/GLBLook/actions/workflows/build.yml) 分别构建两个平台。可在运行记录的 Artifacts 中找到应用压缩包和 Windows 插件。macOS 版包含访达缩略图扩展，Windows 版仅提供 QuickLook 窗口内的预览。
 
 ## 模型与隐私
 

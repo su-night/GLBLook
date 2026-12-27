@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <!--csp-->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GLBLook</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      color-scheme: dark;
+      color: #eef2f8;
+      background: #1b1e24;
+      font: 13px/1.4 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      user-select: none;
+    }
+    #viewport {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      background: radial-gradient(ellipse at 50% 38%, #485262 0%, #303743 56%, #1c222d 100%);
+    }
+    .light #viewport {
+      color: #242935;
+      background: radial-gradient(ellipse at 50% 38%, #feffff 0%, #edf1f7 56%, #d8dfe9 100%);
+    }
+    #canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+    #canvas:active { cursor: grabbing; }
+    #info, #status { position: absolute; pointer-events: none; white-space: pre-line; overflow-wrap: anywhere; }
+    #status {
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: min(90%, 420px);
+      font-size: 14px;
+      line-height: 1.7;
+      text-align: center;
+    }
+    #info {
+      top: 16px;
+      left: 16px;
+      max-width: calc(100% - 32px);
+      padding: 12px 16px;
+      border: 1px solid #ffffff1c;
+      border-radius: 10px;
+      color: #f7f9fc;
+      background: #0b0f16cc;
+      font-size: 12px;
+      line-height: 1.65;
+      text-align: center;
+    }
+    #toolbar {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      grid-template-areas: "tools display scale";
+      align-items: center;
+      gap: 12px;
+      padding: 9px 12px;
+      border-top: 1px solid #ffffff0e;
+      background: #191d24;
+    }
+    .group { display: flex; align-items: center; gap: 2px; }
+    .tools { grid-area: tools; }
+    .display { grid-area: display; justify-content: center; gap: 12px; }
+    .scale { grid-area: scale; justify-content: flex-end; }
+    button, select {
+      font: inherit;
+      color: #d4dbe5;
+      cursor: pointer;
+      border: 0;
+      border-radius: 6px;
+      height: 32px;
+      background: transparent;
+    }
+    button { display: grid; place-items: center; width: 32px; padding: 0; }
+    button:hover, select:enabled:hover { color: white; background: #ffffff14; }
+    button:active { background: #ffffff23; }
+    button:focus-visible, select:focus-visible { outline: 2px solid #81bdff; outline-offset: 2px; }
+    svg {
+      display: block;
+      width: 17px;
+      height: 17px;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: none;
+      pointer-events: none;
+    }
+    .tools button[aria-pressed="true"] { color: #86c5ff; background: #388ce430; }
+    .modes { padding: 2px; border-radius: 8px; background: #ffffff0e; }
+    .modes button { width: 48px; height: 28px; }
+    .modes button[aria-pressed="true"] { background: #2176d2; color: white; font-weight: 600; }
+    .lights { position: relative; }
+    .lights svg { position: absolute; top: 8px; left: 9px; width: 16px; height: 16px; }
+    #lighting { width: 102px; padding-left: 29px; background-color: #ffffff10; }
+    #lighting option { color: #eef2f8; background: #242a33; }
+    #lighting:disabled { cursor: default; color: #838b99; }
+    #lighting:disabled + svg { color: #838b99; }
+    #zoom { min-width: 49px; text-align: center; font-variant-numeric: tabular-nums; color: #c6cdd8; }
+    @media (max-width: 699px) {
+      #toolbar { grid-template-columns: auto 1fr auto; padding-inline: 8px; gap: 8px; }
+      .tools button, .scale button { width: 28px; }
+      .modes button { width: 41px; }
+      .display { gap: 8px; }
+    }
+    @media (max-width: 589px) {
+      #toolbar {
+        grid-template-columns: 1fr 1fr;
+        grid-template-areas: "display display" "tools scale";
+        padding: 7px 10px;
+        gap: 5px;
+      }
+      .display { justify-content: space-between; }
+      .modes { flex: 1; }
+      .modes button { flex: 1; }
+    }
+    @media (max-width: 315px) {
+      .lights svg, #zoom { display: none; }
+      #lighting { width: 75px; padding-left: 4px; }
+      .modes button { width: 32px; }
+    }
+  </style>
+</head>
+<body>
+  <main id="viewport">
+    <canvas id="canvas" aria-label="三维模型，拖动旋转，滚动缩放，按住 Shift 拖动平移"></canvas>
+    <div id="status" role="status">正在读取模型…</div>
+    <div id="info" hidden></div>
+  </main>
+  <footer id="toolbar" aria-label="模型预览工具" hidden>
+    <div class="group tools">
+      <button id="left" title="向左旋转 45°" aria-label="向左旋转 45°">
+        <svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.6 7.3M3 5v6h6"/></svg>
+      </button>
+      <button id="reset" title="恢复初始视角" aria-label="恢复初始视角">
+        <svg viewBox="0 0 24 24"><path d="M3 9V5q0-2 2-2h4m6 0h4q2 0 2 2v4m0 6v4q0 2-2 2h-4m-6 0H5q-2 0-2-2v-4"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+      <button id="right" title="向右旋转 45°" aria-label="向右旋转 45°">
+        <svg viewBox="0 0 24 24"><path d="M21 11a9 9 0 1 0-2.6 7.3M21 5v6h-6"/></svg>
+      </button>
+      <button id="background" title="切换深浅背景" aria-label="切换深浅背景">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor"/></svg>
+      </button>
+      <button id="details" title="模型信息与操作提示" aria-label="模型信息与操作提示" aria-controls="info">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M11 11h1v5m-1 0h2M12 7.5v.2"/></svg>
+      </button>
+    </div>
+    <div class="group display">
+      <div class="group modes" role="group" aria-label="显示模式">
+        <button data-mode="material" aria-pressed="true" title="光照与材质" aria-label="材质">材质</button>
+        <button data-mode="color" aria-pressed="false" title="原始贴图颜色" aria-label="原色">原色</button>
+        <button data-mode="clay" aria-pressed="false" title="检查表面形状" aria-label="素模">素模</button>
+        <button data-mode="wire" aria-pressed="false" title="查看三角网格" aria-label="线框">线框</button>
+      </div>
+      <div class="lights">
+        <select id="lighting" aria-label="光照预设" title="光照预设">
+          <option value="soft">柔光</option>
+          <option value="warm">暖光</option>
+          <option value="rim">轮廓光</option>
+        </select>
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+      </div>
+    </div>
+    <div class="group scale">
+      <button id="minus" title="缩小" aria-label="缩小">
+        <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6"/></svg>
+      </button>
+      <output id="zoom" aria-label="缩放比例">100%</output>
+      <button id="plus" title="放大" aria-label="放大">
+        <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg>
+      </button>
+    </div>
+  </footer>
+  <!--bundle-->
+</body>
+</html>

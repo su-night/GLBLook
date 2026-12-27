@@ -16,7 +16,7 @@
       <HintPath>../bin/$(Configuration)/net462/QuickLook.Plugin.GLBLook.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net462" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
     <PackageReference Include="QuickLook.Common" Version="4.6.0" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4078.44" IncludeAssets="compile" />
   </ItemGroup>

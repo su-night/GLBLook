@@ -4,6 +4,15 @@
 
 在文件管理器里选中一个 `.glb` 文件，按空格键查看。拖动模型调整角度，滚动缩放，切换材质、原色、素模与线框，或使用柔光、暖光和轮廓光观察表面细节。
 
+## 下载
+
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| macOS 14+ · Apple Silicon | [GLBLook 1.1.0](https://github.com/su-night/GLBLook/releases/download/preview-1/GLBLook-macOS-arm64.zip) | 快速查看与缩略图扩展，临时签名，未经公证 |
+| Windows · QuickLook 4.6.0 | [GLBLook 1.0.0 测试版](https://github.com/su-night/GLBLook/releases/download/preview-1/QuickLook.Plugin.GLBLook.qlplugin) | QuickLook 插件，需要 WebView2 和 WebGL 2 |
+
+[预发布说明与 SHA-256 校验值](https://github.com/su-night/GLBLook/releases/tag/preview-1) · [构建与测试记录](https://github.com/su-night/GLBLook/actions/runs/52063013906)
+
 ## macOS
 
 [macOS 源码与安装说明](macOS/README.md) · Swift、Metal、AppKit
